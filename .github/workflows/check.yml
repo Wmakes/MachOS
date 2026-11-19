@@ -1,0 +1,54 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+    env:
+      OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+      OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - name: Fetch dependency tags
+        run: git submodule foreach 'git fetch --tags --force'
+      - name: Install build and guest tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld gdisk e2fsprogs mtools xorriso python3 qemu-system-x86 ovmf
+      - uses: ./.github/actions/setup-mach
+      - name: Host regressions
+        run: |
+          mach info
+          tools/deps.sh
+          mach dep pull kernel
+          mach test kernel -t host -p "${{ matrix.profile }}" -a ethernet-tests -a memory-tests -a console-tests -a drbg-tests
+          python3 tools/test_machboot.py
+          python3 tools/test_cabundle.py
+      - name: Offline dependency builds
+        if: matrix.profile == 'release'
+        run: python3 tools/test_deps.py
+      - name: Compile system and run guest regressions
+        run: python3 tools/test.py -p "${{ matrix.profile }}" socket-kernel socket-kernel-smp posix-fds std
+      - name: Retain guest diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: checks-${{ matrix.profile }}
+          path: |
+            out/headless/*.log
+            out/headless/results-*.json
+          if-no-files-found: ignore

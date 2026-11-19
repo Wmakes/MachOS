@@ -7,7 +7,13 @@ cd "$(dirname "$0")/.."
 PROFILE="${1:-release}"
 (cd machboot && mach dep pull . >/dev/null && mach build . -t uefi -p "$PROFILE") >&2
 OUT="machboot/out/uefi/$PROFILE"
-lld-link -subsystem:efi_application -entry:mainCRTStartup -nodefaultlib \
-    $(find "$OUT/obj" -name '*.o' | sort) -out:"$OUT/BOOTX64.EFI" 2>&1 \
-    | grep -v "longer than 8 characters" >&2 || true
+LOG=$(mktemp)
+trap 'rm -f "$LOG"' EXIT HUP INT TERM
+if lld-link -subsystem:efi_application -entry:mainCRTStartup -nodefaultlib \
+    $(find "$OUT/obj" -name '*.o' | sort) -out:"$OUT/BOOTX64.EFI" >"$LOG" 2>&1; then
+    grep -v "longer than 8 characters" "$LOG" >&2 || true
+else
+    cat "$LOG" >&2
+    exit 1
+fi
 echo "$OUT/BOOTX64.EFI"

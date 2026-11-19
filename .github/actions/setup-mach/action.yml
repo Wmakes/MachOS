@@ -1,0 +1,26 @@
+name: Set up Mach
+description: Install a verified, pinned Linux x86_64 compiler
+inputs:
+  version:
+    description: Compiler release (empty uses the supported default)
+    default: "6.10.1"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MACH_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        ver="${MACH_VERSION#v}"
+        ver="${ver:-6.10.1}"
+        [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Mach version" >&2; exit 1; }
+        base=https://github.com/briar-systems/mach/releases/download/v$ver
+        archive="mach-$ver-x86_64-linux.tar.gz"
+        dest="$RUNNER_TEMP/mach-bin"; dl="$RUNNER_TEMP/mach-dl"
+        mkdir -p "$dest" "$dl"
+        curl -fsSL -o "$dl/$archive" "$base/$archive"
+        curl -fsSL -o "$dl/SHA256SUMS" "$base/SHA256SUMS"
+        (cd "$dl" && awk -v file="$archive" '$2 == file {print; found=1} END {if (!found) exit 1}' SHA256SUMS | sha256sum -c -)
+        tar -xzf "$dl/$archive" -C "$dest"
+        echo "$dest" >> "$GITHUB_PATH"

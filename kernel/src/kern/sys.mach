@@ -1083,8 +1083,10 @@ fun sys_sbrk(n: u64) u64 {
     val p: *proc.Proc = cur();
     val old: u64 = p.brk;
     if (n == 0) { ret old; }
-    val limit: u64 = mmap.lowest(p) - mmap.GAP; # below the mappings
-    if (n > limit || old + n > limit) { ret e(abi.E_NOMEM); }
+    val low: u64 = mmap.lowest(p);
+    if (low < mmap.GAP) { ret e(abi.E_NOMEM); }
+    val limit: u64 = low - mmap.GAP; # below automatic and fixed mappings
+    if (old > limit || n > limit - old) { ret e(abi.E_NOMEM); }
     var va: u64 = (old + 4095) & ~4095::u64;
     val end: u64 = old + n;
     for (va < end) {

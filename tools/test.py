@@ -566,6 +566,9 @@ def stdsuite_steps():
 
 
 
+KERNEL_SUITE = []
+
+
 def with_kernel_sockets():
     """Run the kernel's socket syscall regressions using the standard dispatcher runner."""
     p = PROFILE[0]
@@ -575,10 +578,16 @@ def with_kernel_sockets():
     output = os.path.join(ROOT, "kernel", "out", "machos", p, "socket-tests-dispatcher")
     if os.path.isfile(output):
         os.remove(output)
-    subprocess.run(["mach", "test", "kernel", "-a", "socket-tests", "-t", "machos", "-p", p,
-                    "-o", os.path.join("out", "machos", p, "socket-tests-dispatcher")], cwd=ROOT)
-    if not os.path.isfile(output):
-        raise RuntimeError("socket test dispatcher was not built")
+    base = ["mach", "test", "kernel", "-a", "socket-tests", "-t", "machos", "-p", p]
+    listing = subprocess.run(base + ["--list"], cwd=ROOT, check=True,
+                             stdout=subprocess.PIPE, text=True).stdout
+    KERNEL_SUITE[:] = [line.split()[0] for line in listing.splitlines() if "#" in line]
+    if not KERNEL_SUITE:
+        raise RuntimeError("kernel test dispatcher contains no tests")
+    built = subprocess.run(base + ["-o", os.path.join("out", "machos", p, "socket-tests-dispatcher")],
+                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if built.returncode not in (0, 1) or not os.path.isfile(output):
+        raise RuntimeError(built.stdout)
     project = os.path.join(ROOT, "examples", "stdtest")
     subprocess.run(["mach", "dep", "pull", "."], cwd=project, check=True)
     subprocess.run(["mach", "build", ".", "-a", "runtests", "-t", "machos", "-p", p], cwd=project, check=True)
@@ -590,6 +599,11 @@ def with_kernel_sockets():
     with tempfile.TemporaryDirectory(prefix="machos-symlinks-") as fixture:
         os.symlink("/etc/motd", os.path.join(fixture, "fast-link"))
         put_test_tree(fixture, "/root")
+
+
+def kernel_suite_steps():
+    return ["wait:" + P, f"send:runtests /bin/socket-tests 0 {len(KERNEL_SUITE) - 1}\\n",
+            "wait:runtests:", "wait:" + P]
 
 
 UDP_ECHO = []
@@ -1380,13 +1394,13 @@ TESTS = [
 
     ("socket-kernel", False, True,
      ["--prep", with_kernel_sockets, "--boot", disk,
-      "wait:" + P, "send:runtests /bin/socket-tests 0 19\\n", "wait:runtests:", "wait:" + P],
-     ["runtests: 20 passed, 0 failed, 0 hung"]),
+      kernel_suite_steps],
+     []),
 
     ("socket-kernel-smp", False, True,
      ["--prep", with_kernel_sockets, "--boot", disk, "--qemu=-smp", "--qemu=4",
-      "wait:" + P, "send:runtests /bin/socket-tests 0 19\\n", "wait:runtests:", "wait:" + P],
-     ["runtests: 20 passed, 0 failed, 0 hung"]),
+      kernel_suite_steps],
+     []),
 
     ("entropy-required", False, False,
      ["--nologin", "--boot", disk, "--qemu=-cpu", "--qemu=max,-rdrand,-rdseed",
@@ -2007,25 +2021,24 @@ def run(name, keep, fsck, steps, expect, profile):
         print("     | " + summary, flush=True)
         if failures or len(results) != len(selected):
             problems.append(summary + f" ({len(results)}/{len(selected)} completed)")
-    if name == "stdtest":
-        with open(os.path.join(ROOT, "out", "headless", "stdtest.log"), "w") as f:
-            f.write(out)
+    if name in ("stdtest", "socket-kernel", "socket-kernel-smp"):
+        suite = STD_SUITE if name == "stdtest" else KERNEL_SUITE
         results = list(re.finditer(r"^(ok|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
         failures = [match for match in results if match[1] != "ok"]
         for match in failures:
             index = int(match[2])
-            label = STD_SUITE[index] if index < len(STD_SUITE) else "unknown test"
+            label = suite[index] if index < len(suite) else "unknown test"
             print(f"     | {match[1]} {index} {label}{match[3]}", flush=True)
         summary = re.search(r"runtests: (\d+) passed, (\d+) failed, (\d+) hung", out)
         if summary:
             print("     | " + summary[0], flush=True)
             completed = sum(int(summary[i]) for i in (1, 2, 3))
             indices = [int(match[2]) for match in results]
-            if (completed != len(STD_SUITE) or indices != list(range(len(STD_SUITE)))
+            if (completed != len(suite) or indices != list(range(len(suite)))
                     or failures or int(summary[2]) or int(summary[3])):
-                problems.append(summary[0] + f" ({len(results)}/{len(STD_SUITE)} completed)")
+                problems.append(summary[0] + f" ({len(results)}/{len(suite)} completed)")
         else:
-            problems.append("std test dispatcher did not finish")
+            problems.append("test dispatcher did not finish")
     at = 0
     for want in expect:
         i = out.find(want, at)

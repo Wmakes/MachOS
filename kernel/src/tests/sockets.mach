@@ -396,6 +396,126 @@ test regression__adjacent_mappings_preserve_page_boundaries {
     ret 0;
 }
 
+# Permission changes must retain every piece of a fragmented reservation.
+test regression__mprotect_preserves_more_than_64_regions {
+    val flags: u64 = abi.MAP_PRIVATE | abi.MAP_ANONYMOUS;
+    val rw: u64 = abi.PROT_READ | abi.PROT_WRITE;
+    val base: u64 = sys.mmap(0, 80 * 4096, rw, flags, 0, 0);
+    if (abi.is_err(base) != 0) { ret 1; }
+    var i: u64 = 0;
+    for (i < 80) {
+        @((base + i * 4096)::*u8) = 42;
+        if ((i & 1) == 0 && sys.mprotect(base + i * 4096, 4096, abi.PROT_READ) != 0) { ret 2; }
+        i = i + 1;
+    }
+    if (sys.mprotect(base, 80 * 4096, abi.PROT_READ) != 0) { ret 3; }
+    i = 0;
+    for (i < 80) {
+        if (call(abi.GETRANDOM, base + i * 4096, 1, 0) != abi.err(abi.E_FAULT)) { ret 4; }
+        i = i + 1;
+    }
+    if (sys.mprotect(base, 80 * 4096, rw) != 0) { ret 5; }
+    i = 0;
+    for (i < 80) {
+        if (call(abi.GETRANDOM, base + i * 4096, 1, 0) != 1) { ret 6; }
+        i = i + 1;
+    }
+    ret sys.munmap(base, 80 * 4096)::i32;
+}
+
+test regression__automatic_mmap_skips_fixed_reservations {
+    val flags: u64 = abi.MAP_PRIVATE | abi.MAP_ANONYMOUS;
+    val rw: u64 = abi.PROT_READ | abi.PROT_WRITE;
+    val anchor: u64 = sys.mmap(0, 4096, rw, flags, 0, 0);
+    if (abi.is_err(anchor) != 0) { ret 1; }
+    val fixed: u64 = sys.mmap(anchor - 4096, 4096, rw, flags | abi.MAP_FIXED, 0, 0);
+    if (fixed != anchor - 4096) { ret 2; }
+    @(fixed::*u8) = 42;
+    val next: u64 = sys.mmap(0, 8192, rw, flags, 0, 0);
+    if (abi.is_err(next) != 0 || (next < fixed + 4096 && next + 8192 > fixed)) { ret 3; }
+    @(next::*u8) = 19;
+    if (@(fixed::*u8) != 42) { ret 4; }
+    if (sys.munmap(next, 8192) != 0 || sys.munmap(fixed, 8192) != 0) { ret 5; }
+    ret 0;
+}
+
+test regression__file_mmap_none_blocks_user_and_kernel_reads {
+    val fd: u64 = sys.open("/etc/motd", 9, abi.O_READ);
+    if (abi.is_err(fd) != 0) { ret 1; }
+    val base: u64 = sys.mmap(0, 4096, abi.PROT_NONE, abi.MAP_PRIVATE, fd, 0);
+    sys.close(fd);
+    if (abi.is_err(base) != 0) { ret 2; }
+    if (sys.write(1, base::*u8, 1) != abi.err(abi.E_FAULT)) { ret 3; }
+    val child: u64 = sys.fork();
+    if (abi.is_err(child) != 0) { ret 4; }
+    if (child == 0) { sys.exit((@(base::*u8))::u64); }
+    var status: u64 = 0;
+    if (sys.waitpid(child, ?status, 0) != child || abi.wifsignaled(status) == 0 || abi.wtermsig(status) != abi.SIGSEGV) { ret 5; }
+    if (sys.mprotect(base, 4096, abi.PROT_READ) != 0 || sys.write(1, base::*u8, 1) != 1) { ret 6; }
+    ret sys.munmap(base, 4096)::i32;
+}
+
+test regression__mmap_rejects_invalid_flags_and_wrapping_ranges {
+    val flags: u64 = abi.MAP_PRIVATE | abi.MAP_ANONYMOUS;
+    val base: u64 = sys.mmap(0, 4096, abi.PROT_READ, flags, 0, 0);
+    if (abi.is_err(base) != 0) { ret 1; }
+    if (sys.mmap(0, 4096, abi.PROT_READ, flags | abi.MAP_SHARED, 0, 0) != abi.err(abi.E_INVAL)) { ret 2; }
+    if (sys.mprotect(base, 4096, 8) != abi.err(abi.E_INVAL)) { ret 3; }
+    if (sys.munmap(base, 0xFFFFFFFFFFFFFFFF) != abi.err(abi.E_INVAL)) { ret 4; }
+    if (sys.mprotect(base, 0xFFFFFFFFFFFFFFFF, abi.PROT_READ) != abi.err(abi.E_INVAL)) { ret 5; }
+    if (sys.mmap(0, 4096, 8, flags, 0, 0) != abi.err(abi.E_INVAL)) { ret 6; }
+    if (sys.mmap(0, 4096, abi.PROT_READ, flags | 0x8000, 0, 0) != abi.err(abi.E_INVAL)) { ret 7; }
+    ret sys.munmap(base, 4096)::i32;
+}
+
+# A read-only page shared at fork still needs a private copy after an upgrade.
+test regression__mprotect_write_upgrade_keeps_forked_readonly_pages_private {
+    val base: u64 = sys.mmap(0, 4096, abi.PROT_READ, abi.MAP_PRIVATE | abi.MAP_ANONYMOUS, 0, 0);
+    if (abi.is_err(base) != 0 || @(base::*u8) != 0) { ret 1; }
+    val child: u64 = sys.fork();
+    if (abi.is_err(child) != 0) { ret 2; }
+    if (child == 0) {
+        if (sys.mprotect(base, 4096, abi.PROT_READ | abi.PROT_WRITE) != 0) { sys.exit(3); }
+        @(base::*u8) = 42;
+        sys.exit(0);
+    }
+    var status: u64 = 0;
+    if (sys.waitpid(child, ?status, 0) != child || abi.wifexited(status) == 0 || abi.wexitstatus(status) != 0) { ret 4; }
+    if (@(base::*u8) != 0) { ret 5; }
+    ret sys.munmap(base, 4096)::i32;
+}
+
+test regression__fixed_mappings_bound_heap_growth {
+    val brk: u64 = sys.sbrk(0);
+    val fixed: u64 = ((brk + 4095) & ~4095::u64) + 0x1000000;
+    val mapped: u64 = sys.mmap(fixed, 4096, abi.PROT_READ | abi.PROT_WRITE,
+                              abi.MAP_PRIVATE | abi.MAP_ANONYMOUS | abi.MAP_FIXED, 0, 0);
+    if (mapped != fixed) { ret 1; }
+    @(fixed::*u8) = 42;
+    if (sys.sbrk(8192) != abi.err(abi.E_NOMEM) || sys.sbrk(0) != brk || @(fixed::*u8) != 42) { ret 2; }
+    ret sys.munmap(fixed, 4096)::i32;
+}
+
+test regression__file_mmap_rejects_wrapping_offsets {
+    val fd: u64 = sys.open("/etc/motd", 9, abi.O_READ);
+    if (abi.is_err(fd) != 0) { ret 1; }
+    val result: u64 = sys.mmap(0, 8192, abi.PROT_READ, abi.MAP_PRIVATE, fd, 0xFFFFFFFFFFFFF000);
+    sys.close(fd);
+    if (result != abi.err(abi.E_INVAL)) { ret 2; }
+    ret 0;
+}
+
+test regression__mprotect_rejects_holes_without_changing_other_pages {
+    val base: u64 = sys.mmap(0, 12288, abi.PROT_READ | abi.PROT_WRITE,
+                             abi.MAP_PRIVATE | abi.MAP_ANONYMOUS, 0, 0);
+    if (abi.is_err(base) != 0) { ret 1; }
+    if (sys.mprotect(base + 4096, 0, abi.PROT_NONE) != 0) { ret 2; }
+    if (sys.munmap(base + 4096, 4096) != 0) { ret 3; }
+    if (sys.mprotect(base, 12288, abi.PROT_NONE) != abi.err(abi.E_NOMEM)) { ret 4; }
+    if (call(abi.GETRANDOM, base, 1, 0) != 1 || call(abi.GETRANDOM, base + 8192, 1, 0) != 1) { ret 5; }
+    ret sys.munmap(base, 12288)::i32;
+}
+
 # Metadata handles retain an inode without granting access to its contents.
 test regression__metadata_handles_cannot_acquire_content_access {
     val efi: u64 = sys.open("/boot/efi", 9, abi.O_READ | abi.O_DIRECTORY);
