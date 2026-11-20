@@ -396,6 +396,26 @@ test regression__adjacent_mappings_preserve_page_boundaries {
     ret 0;
 }
 
+# mlibc uses 32-bit futex words; existing Mach programs retain the 64-bit ABI.
+test regression__futex_32bit_words_stop_at_page_boundary {
+    val base: u64 = sys.mmap(0, 8192, abi.PROT_READ | abi.PROT_WRITE,
+                             abi.MAP_PRIVATE | abi.MAP_ANONYMOUS, 0, 0);
+    if (abi.is_err(base) != 0) { ret 1; }
+    if (sys.mprotect(base + 4096, 4096, abi.PROT_NONE) != 0) { ret 2; }
+    val word: u64 = base + 4092;
+    @(word::*u32) = 0xAABBCCDD;
+    if (sys.raw(abi.FUTEX_WAIT32, word, 1, 1, 0, 0) != abi.err(abi.E_AGAIN)) { ret 3; }
+    if (sys.raw(abi.FUTEX_WAIT32, word, 0xAABBCCDD, 1, 0, 0) != abi.err(abi.E_TIMEDOUT)) { ret 4; }
+    if (sys.raw(abi.FUTEX_WAIT, word, 0xAABBCCDD, 1, 0, 0) != abi.err(abi.E_FAULT)) { ret 5; }
+    if (sys.raw(abi.FUTEX_WAKE32, word, 1, 0, 0, 0) != 0) { ret 6; }
+    if (sys.raw(abi.FUTEX_WAIT32, word, 0xFFFFFFFFFFFFFFFF, 1, 0, 0) != abi.err(abi.E_INVAL)) { ret 7; }
+    val legacy: u64 = base + 4080;
+    @(legacy::*u64) = 9;
+    if (sys.raw(abi.FUTEX_WAIT, legacy, 9, 1, 0x123, 0x456) != abi.err(abi.E_TIMEDOUT)) { ret 8; }
+    if (sys.raw(abi.FUTEX_WAKE, legacy, 1, 0x123, 0x456, 0x789) != 0) { ret 9; }
+    ret sys.munmap(base, 8192)::i32;
+}
+
 # Permission changes must retain every piece of a fragmented reservation.
 test regression__mprotect_preserves_more_than_64_regions {
     val flags: u64 = abi.MAP_PRIVATE | abi.MAP_ANONYMOUS;

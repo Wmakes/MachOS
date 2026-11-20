@@ -1,0 +1,67 @@
+diff --git a/libcxx/include/__config b/libcxx/include/__config
+index 699e195d..78774a42 100644
+--- a/libcxx/include/__config
++++ b/libcxx/include/__config
+@@ -334,7 +334,7 @@ _LIBCPP_HARDENING_MODE_DEBUG
+ #  if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||                     \
+       defined(__DragonFly__)
+ #    define _LIBCPP_USING_ARC4_RANDOM
+-#  elif defined(__wasi__) || defined(__EMSCRIPTEN__)
++#  elif defined(__wasi__) || defined(__EMSCRIPTEN__) || defined(__machos__)
+ #    define _LIBCPP_USING_GETENTROPY
+ #  elif defined(__Fuchsia__)
+ #    define _LIBCPP_USING_FUCHSIA_CPRNG
+diff --git a/libcxx/include/__locale_dir/locale_base_api.h b/libcxx/include/__locale_dir/locale_base_api.h
+index 8dbc28e8..33653dfb 100644
+--- a/libcxx/include/__locale_dir/locale_base_api.h
++++ b/libcxx/include/__locale_dir/locale_base_api.h
+@@ -119,7 +119,7 @@
+ #    include <__locale_dir/support/windows.h>
+ #  elif defined(__Fuchsia__)
+ #    include <__locale_dir/support/fuchsia.h>
+-#  elif defined(__linux__)
++#  elif defined(__linux__) || defined(__machos__)
+ #    include <__locale_dir/support/linux.h>
+ #  else
+ 
+diff --git a/libcxx/include/__locale_dir/messages.h b/libcxx/include/__locale_dir/messages.h
+index c04bf040..f52e7988 100644
+--- a/libcxx/include/__locale_dir/messages.h
++++ b/libcxx/include/__locale_dir/messages.h
+@@ -22,7 +22,7 @@
+ 
+ #  if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+ // Most unix variants have catopen.  These are the specific ones that don't.
+-#    if !defined(__BIONIC__) && !defined(_NEWLIB_VERSION) && !defined(__EMSCRIPTEN__)
++#    if !defined(__BIONIC__) && !defined(_NEWLIB_VERSION) && !defined(__EMSCRIPTEN__) && !defined(__machos__)
+ #      define _LIBCPP_HAS_CATOPEN 1
+ #      include <nl_types.h>
+ #    else
+diff --git a/libcxx/src/random.cpp b/libcxx/src/random.cpp
+index 5c664481..2ed71926 100644
+--- a/libcxx/src/random.cpp
++++ b/libcxx/src/random.cpp
+@@ -22,7 +22,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#if defined(_LIBCPP_USING_GETENTROPY)
++#if defined(_LIBCPP_USING_GETENTROPY) && defined(__machos__)
++#  include <unistd.h>
++#elif defined(_LIBCPP_USING_GETENTROPY)
+ #  include <sys/random.h>
+ #elif defined(_LIBCPP_USING_DEV_RANDOM)
+ #  include <fcntl.h>
+diff --git a/libunwind/src/AddressSpace.hpp b/libunwind/src/AddressSpace.hpp
+index 5551c7d4..ccc2f9d9 100644
+--- a/libunwind/src/AddressSpace.hpp
++++ b/libunwind/src/AddressSpace.hpp
+@@ -603,7 +603,7 @@ inline bool LocalAddressSpace::findUnwindSections(pint_t targetAddr,
+   // `_dl_find_object`. Use _LIBUNWIND_SUPPORT_DWARF_INDEX, because libunwind
+   // support for _dl_find_object on other unwind formats is not implemented,
+   // yet.
+-#if defined(DLFO_STRUCT_HAS_EH_DBASE) & defined(_LIBUNWIND_SUPPORT_DWARF_INDEX)
++#if defined(DLFO_STRUCT_HAS_EH_DBASE) & defined(_LIBUNWIND_SUPPORT_DWARF_INDEX) && !defined(__machos__)
+   // We expect `_dl_find_object` to return PT_GNU_EH_FRAME.
+ #if DLFO_EH_SEGMENT_TYPE != PT_GNU_EH_FRAME
+ #error _dl_find_object retrieves an unexpected section type

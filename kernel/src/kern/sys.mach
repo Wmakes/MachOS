@@ -1631,12 +1631,16 @@ fun sys_thread_exit() u64 {
     ret 0;
 }
 
-fun sys_futex_wait(addr: u64, expected: u64, ms: u64) u64 {
-    if ((addr & 7) != 0 || ok(addr, 8, 0) == 0) { ret e(abi.E_FAULT); }
-    if (@(addr::*u64) != expected) { ret e(abi.E_AGAIN); }
+fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
+    if ((addr & (bytes - 1)) != 0 || ok(addr, bytes, 0) == 0) { ret e(abi.E_FAULT); }
+    if (bytes == 4) {
+        if (expected > 0xFFFFFFFF) { ret e(abi.E_INVAL); }
+        if ((@(addr::*u32))::u64 != expected) { ret e(abi.E_AGAIN); }
+    } or { if (@(addr::*u64) != expected) { ret e(abi.E_AGAIN); } }
     var t: u64 = 0;
     if (ms != 0) {
         # the next tick may be imminent; only whole subsequent ticks count.
+        if (ms > (0xFFFFFFFFFFFFFFFF - 999) / apic.HZ) { ret e(abi.E_INVAL); }
         t = (ms * apic.HZ + 999) / 1000 + 1;
     }
     if (proc.futex_wait(addr, t) != 0) { ret e(abi.E_TIMEDOUT); }
@@ -1982,9 +1986,12 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.GETPEERNAME) { ret sys_getpeername(a, b); }
     if (n == abi.THREAD_SPAWN) { ret sys_thread_spawn(a, b, c, d, f5); }
     if (n == abi.THREAD_EXIT) { ret sys_thread_exit(); }
-    if (n == abi.FUTEX_WAIT) { ret sys_futex_wait(a, b, c); }
-    if (n == abi.FUTEX_WAKE) {
-        if ((a & 7) != 0) { ret e(abi.E_FAULT); }
+    if (n == abi.FUTEX_WAIT) { ret sys_futex_wait(a, b, c, 8); }
+    if (n == abi.FUTEX_WAIT32) { ret sys_futex_wait(a, b, c, 4); }
+    if (n == abi.FUTEX_WAKE || n == abi.FUTEX_WAKE32) {
+        var bytes: u64 = 8;
+        if (n == abi.FUTEX_WAKE32) { bytes = 4; }
+        if ((a & (bytes - 1)) != 0) { ret e(abi.E_FAULT); }
         ret proc.futex_wake(cur(), a, b);
     }
     if (n == abi.SET_FSBASE) {

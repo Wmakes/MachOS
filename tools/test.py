@@ -569,6 +569,23 @@ def stdsuite_steps():
 KERNEL_SUITE = []
 
 
+def with_mlibc():
+    """Build the native C/C++ sysroot and install its guest regressions."""
+    logs = Path(ROOT) / 'out/headless'
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f'mlibc-build-{PROFILE[0]}.log'
+    with log.open('w') as output:
+        built = subprocess.run([sys.executable, 'tools/libc.py', '-p', PROFILE[0], '--examples'],
+                               cwd=ROOT, stdout=output, stderr=subprocess.STDOUT)
+    if built.returncode:
+        raise RuntimeError(f'mlibc build failed; see {log}:\n' + log.read_text()[-5000:])
+    subprocess.run(['tools/mkimage.sh', PROFILE[0], '--fresh'], cwd=ROOT, check=True,
+                   stdout=subprocess.PIPE)
+    for source, name in (('c-smoke', 'mlibc-c'), ('cxx-smoke', 'mlibc-cxx')):
+        subprocess.run(['tools/put.sh', f'out/libc/{PROFILE[0]}/{source}', '/bin/' + name, disk()],
+                       cwd=ROOT, check=True, stdout=subprocess.PIPE)
+
+
 def with_kernel_sockets():
     """Run the kernel's socket syscall regressions using the standard dispatcher runner."""
     p = PROFILE[0]
@@ -1396,6 +1413,15 @@ TESTS = [
      ["--prep", with_kernel_sockets, "--boot", disk,
       kernel_suite_steps],
      []),
+
+    ("mlibc", False, True,
+     ["--prep", with_mlibc, "--boot", disk,
+      "wait:" + P, "send:mlibc-c one two; echo c-status $?\\n", "wait:" + P,
+      "send:mlibc-cxx; echo cxx-status $?\\n", "wait:" + P],
+     ["mlibc C: args, constructors, TLS, allocation, files, errno, memory, clock, random, fork and exec passed",
+      "mlibc C: exit handlers passed", "c-status 0",
+      "mlibc C++: STL, streams, filesystem, constructors, TLS, exceptions and unwinding passed",
+      "mlibc C++: global destructors passed", "cxx-status 0"]),
 
     ("socket-kernel-smp", False, True,
      ["--prep", with_kernel_sockets, "--boot", disk, "--qemu=-smp", "--qemu=4",
