@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OS_VERSION = re.search(r'^version = "([^"]+)"',
                        (Path(ROOT) / "kernel/mach.toml").read_text(), re.M)[1]
-NEXT_OS_VERSION = "0.9.5"
+NEXT_OS_VERSION = "0.9.6"
 P = r"[^\r\n ]+@[^\r\n :]+:[^\r\n]*[$#] "  # shell prompt, not a printed comment
 TARGET = os.path.join(ROOT, "out", "headless", "target.img")
 BROKEN = os.path.join(ROOT, "out", "headless", "broken.img")
@@ -1132,7 +1132,7 @@ TESTS = [
     ("usability-reboot", True, True,
      ["wait:" + P,
       "send:uname -n; config get ttys; env; cat /proc/sys/kernel/keymap; config set keymap de; env LC_ALL=C config set keymap de; env LANG=de_DE.UTF-8 stat /; env LANG=mt_MT.UTF-8 stat /; env LANG=sr_RS.UTF-8@latin stat /; test \"$(uname -n)\" = configured; echo boot-config-status $?\\n", "wait:" + P],
-     ["MachOS 0.9.4", "logowanie: ", "configured", "1", "LANG=pl_PL.UTF-8", "de",
+     ["MachOS 0.9.5", "logowanie: ", "configured", "1", "LANG=pl_PL.UTF-8", "de",
       "config: zapisano", "config: saved", "Verzeichnis", "direttorju", "fascikla",
       "boot-config-status 0"]),
 
@@ -1279,7 +1279,7 @@ TESTS = [
     ("live-iso", False, False,
      ["--prep", lambda: sh("tools/iso.sh out/headless/live.iso"), "--boot", os.path.join(ROOT, "out/headless/live.iso"),
       "wait:" + P, "send:dmesg | grep -E 'live system|loaded by'; ls /bin | wc -l; mpm list; mpm info coreutils\\n", "wait:" + P],
-     ["loaded by machboot", "live system: running from memory", "machos-base 0.9.4", "mpm: installed files verified"]),
+     ["loaded by machboot", "live system: running from memory", "machos-base 0.9.5", "mpm: installed files verified"]),
 
     # FAT32 on a USB stick: read the host's files, write, rename, remove;
     # the host's fsck.fat checks it after
@@ -1313,7 +1313,7 @@ TESTS = [
     ("dualboot", False, False,
      ["--prep", fake_windows, "--boot", DUAL, "--nologin", "sleep:2.5", "keys:<down><down><down>", "sleep:0.5",
       "keys:<ret>", "wait:booting Windows", "login:root:machos", "wait:" + P],
-     ["Windows", "machboot: booting Windows", "machboot 0.9.4"]),
+     ["Windows", "machboot: booting Windows", "machboot 0.9.5"]),
 
     # machboot hide: no menu, straight into MachOS
     ("hidden-menu", False, True,
@@ -1449,8 +1449,8 @@ TESTS = [
      ["wait:" + P, "send:cat /proc/version; head -2 /proc/meminfo; cat /proc/self/status; ls /proc/sys/kernel; cat /proc/stat\\n",
       "wait:" + P,
       "send:uname -a; free; uptime; ps; df; id; whoami; tty; neofetch | grep -c Memory\\n", "wait:" + P],
-     ["MachOS version 0.9.4", "MemTotal:", "Name:", "cat", "Uid:", "hostname", "cpu0",
-      "MachOS 0.9.4 x86_64 on machos", "total", "processes", "PID", "init", "Filesystem", "/dev/sda2",
+     ["MachOS version 0.9.5", "MemTotal:", "Name:", "cat", "Uid:", "hostname", "cpu0",
+      "MachOS 0.9.5 x86_64 on machos", "total", "processes", "PID", "init", "Filesystem", "/dev/sda2",
       "uid=0(root)", "root", "/dev/tty1", "1"]),
 
     ("events", False, False,
@@ -1756,7 +1756,7 @@ TESTS.append(("mpm", False, True,
                "send:echo edited > /etc/mpm-demo.conf; mpm install /bin/upgrade.mpa; cat /etc/mpm-demo.conf; cat /etc/mpm-demo.conf.mpm-new; mpm install /bin/demo.mpa; echo downgrade-status $?\\n", "wait:" + P,
                "send:mpm install --force /bin/ownership.mpa; echo ownership-status $?; mpm remove machos-base; echo base-status $?\\n", "wait:" + P,
                "send:mpm remove mpm-demo; cat /etc/mpm-demo.conf; test -e /opt/mpm/demo; echo removed-file $?; mpm remove --purge mpm-demo; test -e /etc/mpm-demo.conf; echo purged-config $?; test -e /etc/mpm-demo.conf.mpm-new; echo purged-pending $?; mpm remove mpm-helper; sync\\n", "wait:" + P],
-              ["machos-base 0.9.4", "mpm: installed files verified", "mpm: archive verified",
+              ["machos-base 0.9.5", "mpm: installed files verified", "mpm: archive verified",
                "mpm: installed mpm-helper 1.0.0", "mpm: installed mpm-demo 1.0.0", "install-status 0",
                "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83", "mpm: installed files verified", "dependency-status 1",
                "mpm: keeping edited configuration", "mpm: installed mpm-demo 1.1.0", "edited", "setting upgraded", "downgrade-status 1",
@@ -1795,7 +1795,7 @@ TESTS.append(("live-install", False, True,
 
 TESTS.append(("live-installed-boot", True, True,
               ["--boot", TARGET, "wait:" + P, "send:uname -r; mpm info coreutils; test -f /boot/initrd.tar; echo installed-rescue-status $?; sync\\n", "wait:" + P],
-              ["0.9.4", "installed files verified", "installed-rescue-status 0"]))
+              ["0.9.5", "installed files verified", "installed-rescue-status 0"]))
 
 
 TESTS.append(("mpm-network", False, True,
@@ -1820,18 +1820,18 @@ TESTS.append(("mpm-system-rollback", False, True,
               ["--prep", lambda: with_mpm_repository(True), "--boot", disk, "wait:" + P,
                "send:echo '10.0.2.2 tls.test' >> /etc/hosts; export SSL_CERT_FILE=/root/test-ca.pem; cp /root/repository.pub /etc/mpm/keys/machos.pub; config set mpm.repository https://tls.test:9443/mpm/stable.toml; wget -q -O - https://tls.test:9443/mpm/control/system; mpm refresh; cp /boot/kernel.elf /tmp/kernel-before; cp /boot/efi/EFI/BOOT/BOOTX64.EFI /tmp/efi-before; mkdir /boot/efi/EFI/BOOT/MPMNEW.EFI; echo block > /boot/efi/EFI/BOOT/MPMNEW.EFI/block; mpm upgrade; echo failed-system-status $?; cat /etc/mpm/os-version\\n", "wait:" + P,
                "send:rm -r /boot/efi/EFI/BOOT/MPMNEW.EFI; mpm recover; echo system-recover-status $?; test \"$(sha256sum < /boot/kernel.elf)\" = \"$(sha256sum < /tmp/kernel-before)\"; echo kernel-restored $?; test \"$(sha256sum < /boot/efi/EFI/BOOT/BOOTX64.EFI)\" = \"$(sha256sum < /tmp/efi-before)\"; echo efi-restored $?; mpm info machos-kernel; test -e /var/lib/mpm/transaction; echo recovered-lock-status $?; sync\\n", "wait:" + P],
-              ["rollback incomplete", "failed-system-status 1", "0.9.4", "system-recover-status 0", "kernel-restored 0", "efi-restored 0", "installed files verified", "recovered-lock-status 1"]))
+              ["rollback incomplete", "failed-system-status 1", "0.9.5", "system-recover-status 0", "kernel-restored 0", "efi-restored 0", "installed files verified", "recovered-lock-status 1"]))
 
 
 TESTS.append(("mpm-system", False, True,
               ["--prep", lambda: with_mpm_repository(True), "--boot", disk, "wait:" + P,
                "send:echo '10.0.2.2 tls.test' >> /etc/hosts; export SSL_CERT_FILE=/root/test-ca.pem; cp /root/repository.pub /etc/mpm/keys/machos.pub; config set mpm.repository https://tls.test:9443/mpm/stable.toml; mpm refresh; wget -q -O - https://tls.test:9443/mpm/control/system; mpm refresh; echo system-refresh-status $?\\n", "wait:" + P,
                "send:sha256sum /boot/kernel.elf; mpm upgrade; echo system-upgrade-status $?; cat /etc/mpm/os-version; mpm info machos-kernel; grep 'MachOS (previous)' /boot/machboot.conf; sync\\n", "wait:" + P],
-              ["system-refresh-status 0", "system upgrade committed; reboot to start 0.9.5", "system-upgrade-status 0", "0.9.5", "installed files verified", "entry MachOS (previous)"]))
+              ["system-refresh-status 0", "system upgrade committed; reboot to start 0.9.6", "system-upgrade-status 0", "0.9.6", "installed files verified", "entry MachOS (previous)"]))
 
 TESTS.append(("mpm-system-boot", True, True,
               ["--boot", disk, "wait:" + P, "send:uname -r; cat /etc/mpm/os-version; mpm info machos-kernel; mpm search coreutils; sync\\n", "wait:" + P],
-              ["0.9.5", "0.9.5", "installed files verified", "coreutils 0.9.5 -"]))
+              ["0.9.6", "0.9.6", "installed files verified", "coreutils 0.9.6 -"]))
 
 
 TESTS.append(("truecolor", False, True,
