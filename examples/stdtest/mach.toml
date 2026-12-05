@@ -4,30 +4,27 @@
 [project]
 id = "stdtest"
 version = "0.1.0"
-mach = "^6.10"
-src = "src"
-out = "out/{target.name}/{profile.name}"
+mach = "^7"
+src  = "src"
+work = "out/{target.name}/{profile.name}"
 
 [profile.debug]
 default = true
-opt = 0
+optimize = false
 debug = true
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [profile.release]
-opt = 2
+optimize = true
 debug = false
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 # a MachOS program: a static x86_64 ELF linked at 4 MiB. `platform` is what
 # selects std's MachOS layer
 [target.machos]
-isa      = "x86_64"
-os       = "freestanding"
+arch     = "x86_64"
+isa = "x86-64"
+sys      = "freestanding"
 abi      = "sysv64"
 of       = "elf"
 base     = 0x400000
@@ -36,7 +33,7 @@ platform = "machos"
 [artifact.stdtest]
 kind = "bin"
 entry = "main.mach"
-out = "stdtest"
+out = "{project.work}/stdtest"
 targets = ["machos"]
 link = []
 need = []
@@ -50,7 +47,7 @@ path = "../../deps/machos-std"
 [artifact.runtests]
 kind = "bin"
 entry = "runtests.mach"
-out = "runtests"
+out = "{project.work}/runtests"
 targets = ["machos"]
 link = []
 need = []
@@ -59,7 +56,7 @@ need = []
 [artifact.stdsuite]
 kind = "bin"
 entry = "suite.mach"
-out = "stdsuite"
+out = "{project.work}/stdsuite"
 targets = ["machos"]
 link = []
 need = []

@@ -1,36 +1,33 @@
 [project]
 id = "machos"
 version = "0.9.5"
-mach = "^6.10"
-src = "src"
-out = "out/{target.name}/{profile.name}"
+mach = "^7"
+src  = "src"
+work = "out/{target.name}/{profile.name}"
 
 [profile.debug]
 default = true
-opt = 0
+optimize = false
 debug = true
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [profile.release]
-opt = 2
+optimize = true
 debug = false
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [target.kernel]
-isa  = "x86_64"
-os   = "freestanding"
+arch = "x86_64"
+isa = "x86-64"
+sys  = "freestanding"
 abi  = "sysv64"
 of   = "elf"
-base = 0xffffffff80000000
+base = "0xffffffff80000000"
 
 [artifact.kernel]
 kind = "bin"
 entry = "main.mach"
-out = "kernel.elf"
+out = "{project.work}/kernel.elf"
 targets = ["kernel"]
 link = []
 need = []
@@ -40,15 +37,15 @@ path = "../sdk"
 
 # host tests exercise the driver contract without touching PCI hardware.
 [target.host]
-isa = "x86_64"
-os = "linux"
+arch = "x86_64"
+sys = "linux"
 abi = "sysv64"
 of = "elf"
 
 [artifact.ethernet-tests]
 kind = "bin"
 entry = "tests/ethernet.mach"
-out = "ethernet-tests"
+out = "{project.work}/ethernet-tests"
 targets = ["host"]
 link = []
 need = []
@@ -56,15 +53,16 @@ need = []
 [artifact.memory-tests]
 kind = "bin"
 entry = "tests/memory.mach"
-out = "memory-tests"
+out = "{project.work}/memory-tests"
 targets = ["host"]
 link = []
 need = []
 
 # syscall regressions execute in MachOS through the indexed test dispatcher.
 [target.machos]
-isa = "x86_64"
-os = "freestanding"
+arch = "x86_64"
+isa = "x86-64"
+sys = "freestanding"
 abi = "sysv64"
 of = "elf"
 base = 0x400000
@@ -73,7 +71,7 @@ platform = "machos"
 [artifact.socket-tests]
 kind = "bin"
 entry = "tests/sockets.mach"
-out = "socket-tests"
+out = "{project.work}/socket-tests"
 targets = ["machos"]
 link = []
 need = []
@@ -81,7 +79,7 @@ need = []
 [artifact.console-tests]
 kind = "bin"
 entry = "tests/console.mach"
-out = "console-tests"
+out = "{project.work}/console-tests"
 targets = ["host"]
 link = []
 need = []
@@ -89,7 +87,7 @@ need = []
 [artifact.drbg-tests]
 kind = "bin"
 entry = "tests/drbg.mach"
-out = "drbg-tests"
+out = "{project.work}/drbg-tests"
 targets = ["host"]
 link = []
 need = []

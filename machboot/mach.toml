@@ -4,28 +4,24 @@
 [project]
 id = "machboot"
 version = "0.9.5"
-mach = "^6.10"
-src = "src"
-out = "out/{target.name}/{profile.name}"
+mach = "^7"
+src  = "src"
+work = "out/{target.name}/{profile.name}"
 
 [profile.debug]
 default = true
-opt = 0
+optimize = false
 debug = true
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [profile.release]
-opt = 2
+optimize = true
 debug = false
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [target.uefi]
-isa  = "x86_64"
-os   = "windows"
+arch = "x86_64"
+sys  = "windows"
 abi  = "win64"
 of   = "coff"
 base = 0x100000
@@ -33,7 +29,7 @@ base = 0x100000
 [artifact.machboot]
 kind = "bin"
 entry = "main.mach"
-out = "machboot.exe"
+out = "{project.work}/machboot.exe"
 targets = ["uefi"]
 link = []
 need = []
