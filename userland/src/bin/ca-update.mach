@@ -2,7 +2,6 @@
 use std.runtime;
 use os: std.system.os;
 use std.process.exec;
-use std.process.env;
 use std.allocator;
 use std.allocator.page;
 use std.types.bool.bool;
@@ -81,7 +80,7 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     io.close(opened);
     var args: [7]*u8 = [7]*u8{"wget", "--https-only", "-q", "-O", ?temporary[0], url, nil};
-    val child: res[exec.Child, exec.Error] = exec.spawn("/bin/wget", ?args[0], env.environ());
+    val child: res[exec.Child, exec.Error] = exec.spawn("/bin/wget", ?args[0], os.Environment.inherit{});
     var downloaded: bool = false;
     if (sel child.ok) {
         val waited: res[exec.ExitStatus, exec.Error] = exec.wait(child.ok);

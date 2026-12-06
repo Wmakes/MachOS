@@ -13,3 +13,12 @@
 [submodule "deps/mach-http"]
 	path = deps/mach-http
 	url = https://github.com/briar-systems/mach-http.git
+[submodule "deps/mach-toml"]
+	path = deps/mach-toml
+	url = https://github.com/briar-systems/mach-toml.git
+[submodule "deps/mach-deflate"]
+	path = deps/mach-deflate
+	url = https://github.com/briar-systems/mach-deflate.git
+[submodule "deps/mach-encoding"]
+	path = deps/mach-encoding
+	url = https://github.com/briar-systems/mach-encoding.git

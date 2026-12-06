@@ -101,7 +101,7 @@ pub fun matches(path: *u8, file: *pkg.File) u8 {
         io.close(h);
         ret 0;
     }
-    var c:     sha.State = sha.init();
+    var c:     sha.State = sha.make();
     var block: [8192]u8;
     for {
         val n: i64 = io.read(h, ?block[0], 8192);

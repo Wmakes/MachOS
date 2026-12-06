@@ -4,7 +4,7 @@ use sha: crypto.hash.sha256;
 use A:   std.allocator;
 use std.allocator.arena;
 use std.allocator.page;
-use std.data.toml;
+use toml: toml.lib.toml;
 use std.system.os;
 use std.types.error.err;
 use std.types.option.opt;
@@ -316,7 +316,7 @@ pub fun parse(p: *Package, data: *u8, len: u64) u8 {
     if (sel initialized.err) { ret 0; }
     fin { arena.dnit(?storage); }
     var scratch: A.Allocator;
-    val made:    err[A.Error] = arena.make(?scratch, ?storage);
+    val made:    err[A.Error] = arena.allocator(?scratch, ?storage);
     if (sel made.err) { ret 0; }
     val parsed: res[toml.Table, toml.TomlError] = toml.parse(?scratch, (?source[0])::str);
     if (sel parsed.err) { ret 0; }
@@ -330,13 +330,13 @@ pub fun parse(p: *Package, data: *u8, len: u64) u8 {
     var format: u64 = 0;
     var arch:   [32]u8;
     if (integer(?table, "format", ?format) == 0 || format != 1 || text(?table, "name", ?p.name[0], 64) == 0 || name_ok(?p.name[0]) == 0 || text(?table, "version", ?p.version[0], 128) == 0 || compare(?p.version[0], ?p.version[0]) != 0 || text(?table, "arch", ?arch[0], 32) == 0 || io.streq(?arch[0], "x86_64") == 0) { ret 0; }
-    val protection:       opt[u8]          = toml.get_bool(?table, "protected");
+    val protection:       opt[u1]          = toml.get_bool(?table, "protected");
     val protection_value: opt[*toml.Value] = toml.get(?table, "protected");
     if (sel protection_value.some) {
         if (protection_value.some.tag != toml.TYPE_BOOL) { ret 0; }
     }
     p.protected = 0;
-    if (sel protection.some) { p.protected = protection.some; }
+    if (sel protection.some) { p.protected = protection.some::u8; }
     val files: opt[*toml.Array] = toml.get_array(?table, "files");
     if (sel files.none)                                           { ret 0; }
     if (files.some.len == 0 || files.some.len > MAX_FILES::usize) { ret 0; }
@@ -368,8 +368,8 @@ pub fun parse(p: *Package, data: *u8, len: u64) u8 {
         if (sel cfg_value.some) {
             if (cfg_value.some.tag != toml.TYPE_BOOL) { ret 0; }
         }
-        val cfg: opt[u8] = toml.get_bool(t, "config");
-        if (sel cfg.some)                                                                       { f.config = cfg.some; }
+        val cfg: opt[u1] = toml.get_bool(t, "config");
+        if (sel cfg.some)                                                                       { f.config = cfg.some::u8; }
         if (f.config != 0 && (io.len(?f.path[0]) < 6 || io.eq(?f.path[0], 5, "/etc/", 5) == 0)) { ret 0; }
         j = 0;
         for (j < i) {
@@ -412,7 +412,7 @@ pub fun parse(p: *Package, data: *u8, len: u64) u8 {
 }
 
 pub fun digest(data: *u8, len: u64, out: *u8) {
-    var c: sha.State = sha.init();
+    var c: sha.State = sha.make();
     sha.update(?c, data, len::usize);
     var bytes: [32]u8;
     sha.final(?c, ?bytes[0]);

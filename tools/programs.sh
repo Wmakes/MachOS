@@ -13,7 +13,7 @@ for f in src/bin/*.mach; do
 [artifact.$name]
 kind = "bin"
 entry = "bin/$name.mach"
-out = "bin/$name"
+out = "{project.work}/bin/$name"
 targets = ["machos"]
 link = []
 need = []

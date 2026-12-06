@@ -2,14 +2,14 @@
 
 use os:  std.system.os;
 use io:  userland.lib.cli;
-use sha256: std.crypto.hash.sha256;
+use sha256: crypto.hash.sha256;
 use std.runtime;
 
 var buf: [8192]u8;
 val HEX: *u8 = "0123456789abcdef\0";
 
 fun sum(h: i64, name: *u8) {
-    var c: sha256.State = sha256.init();
+    var c: sha256.State = sha256.make();
     for {
         val r: i64 = io.read(h, ?buf[0], 8192);
         if (r <= 0) { brk; }
