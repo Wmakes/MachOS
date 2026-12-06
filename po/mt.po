@@ -664,7 +664,7 @@ msgstr ""
 msgid "  Help"
 msgstr "  Għajnuna"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

@@ -10,7 +10,7 @@
   Getting started:
     `ls /bin` lists commands; `ls --help` explains listing options.
     `config --help` shows how to change persistent system settings.
-    `nano FILE` edits text; `less FILE` reads it; `shutdown` powers off.
+    `edit FILE` edits text; `less FILE` reads it; `shutdown` powers off.
     `passwd` changes your password; `adduser NAME` creates another account.
     `adduser --admin NAME` creates an administrator; use `se COMMAND`.
     `mpm refresh` refreshes the signed repository; `mpm upgrade` updates the system.

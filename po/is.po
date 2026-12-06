@@ -668,7 +668,7 @@ msgstr "Vista breytt biðminni?  "
 msgid "  Help"
 msgstr "  Hjálp"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

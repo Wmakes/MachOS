@@ -1221,17 +1221,17 @@ TESTS = [
      USB_HUB + ["wait:" + P, "keys:echo Behind_hubs<ret>", "wait:" + P],
      ["usb: 1 xhci controller(s), 1 keyboard(s)", "Behind_hubs"]),
 
-    # nano: type, undo, cut and paste, replace all, save on exit
-    ("nano", False, False,
-     ["wait:" + P, "send:nano /tmp/t.txt\\n", "sleep:1", "send:hello world\\nsecond line\\nthird\\n", "sleep:0.5",
+    # edit: type, undo, cut and paste, replace all, save on exit
+    ("edit", False, False,
+     ["wait:" + P, "send:edit /tmp/t.txt\\n", "sleep:1", "send:hello world\\nsecond line\\nthird\\n", "sleep:0.5",
       "send:\\x1bu", "sleep:0.3", "send:\\x1b[A\\x1b[A\\x0b\\x1b[B\\x15", "sleep:0.3",
       "send:\\x1cline\\r", "sleep:0.5", "send:LINE\\r", "sleep:0.5", "send:a", "sleep:0.5",
       "send:\\x18", "sleep:0.5", "send:y", "sleep:0.5", "send:\\r", "sleep:0.8",
       "send:cat /tmp/t.txt; tty\\n", "wait:" + P],
      ["Replaced 1 occurrence", "second LINE\nhello world", "/dev/tty1"]),
 
-    ("nano-utf8", False, False,
-     ["wait:" + P, "send:echo pl > /proc/sys/kernel/keymap; nano /tmp/utf8.txt\\n", "sleep:1",
+    ("edit-utf8", False, False,
+     ["wait:" + P, "send:echo pl > /proc/sys/kernel/keymap; edit /tmp/utf8.txt\\n", "sleep:1",
       "keys:<alt_r-a><alt_r-c><alt_r-e><left><backspace>", "sleep:0.5",
       "keys:<ctrl-s>", "sleep:0.8", "keys:<ctrl-x>", "wait:" + P,
       "send:hd /tmp/utf8.txt; less /tmp/utf8.txt\\n", "sleep:0.8", "wait:ąę",

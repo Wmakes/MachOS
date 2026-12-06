@@ -1,4 +1,4 @@
-# the text editor behind `nano` and `edit`, made to feel like GNU nano:
+# the text editor behind `edit`:
 # a title bar, the text, a status line and two lines of shortcuts.
 #   ^G help         ^X exit          ^O write out     ^S save
 #   ^W where is     ^Q where was     M-W next         ^\ M-R replace
@@ -29,7 +29,8 @@ var want_col: u64 = 0;  # column up/down try to keep
 var top: u64 = 0;       # first line on screen
 var hoff: u64 = 0;      # columns scrolled off to the left
 var dirty: u8 = 0;
-var title: *u8 = nil;   # "nano" or "edit"
+var title: *u8 = nil;
+val DESCRIPTION: *u8 = "edit: a nano-like editor\0";
 var release: [64]u8;
 
 var name: [256]u8;      # the file's name ("" = a new buffer)
@@ -693,7 +694,7 @@ fun lower(c: u8) u8 {
     ret c;
 }
 
-# does the text at `at` match q (ignoring case, like nano)?
+# does the text at `at` match q (ignoring case)?
 fun match_at(at: u64, q: *u8, n: u64) u8 {
     if (at + n > len) { ret 0; }
     var i: u64 = 0;
@@ -939,7 +940,8 @@ var help_lines: [40]*u8;
 
 fun help() {
     var i: u64 = 0;
-    help_lines[i] = "Main nano help text\0"; i = i + 1;
+    help_lines[i] = "Edit help\0"; i = i + 1;
+    help_lines[i] = DESCRIPTION; i = i + 1;
     help_lines[i] = "\0"; i = i + 1;
     help_lines[i] = " Type to insert text. Shortcuts: ^ is Ctrl, M- is Alt (or Esc, then the key).\0"; i = i + 1;
     help_lines[i] = "\0"; i = i + 1;
@@ -1012,6 +1014,11 @@ fun move_lines(k: u64, up: u8) {
 
 pub fun run(argc: u64, argv: **u8, prog: *u8) u64 {
     title = prog;
+    if (argc == 2 && (io.streq(argv[1], "--help") != 0 || io.streq(argv[1], "-h") != 0)) {
+        io.out(DESCRIPTION);
+        io.msg("\nusage: edit [FILE]\n");
+        ret 0;
+    }
     if (argc > 2) {
         io.emsg("usage: \0");
         io.err(prog);

@@ -436,14 +436,6 @@ targets = ["machos"]
 link = []
 need = []
 
-[artifact.nano]
-kind = "bin"
-entry = "bin/nano.mach"
-out = "{project.work}/bin/nano"
-targets = ["machos"]
-link = []
-need = []
-
 [artifact.nc]
 kind = "bin"
 entry = "bin/nc.mach"

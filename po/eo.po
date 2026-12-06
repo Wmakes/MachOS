@@ -668,7 +668,7 @@ msgstr "Ĉu konservi modifitan bufron?  "
 msgid "  Help"
 msgstr "  Helpo"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

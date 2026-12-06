@@ -20,7 +20,7 @@ A small Unix-like operating system for x86_64, written in [mach](https://machlan
 - **Boot**: `machboot`, its own UEFI boot loader (also written in mach), dual boot with Windows, a live ISO that runs from memory and can install itself
 - **Storage**: AHCI and NVMe disks, GPT, ext2 (the root), FAT32 and exFAT (USB sticks, the EFI partition), `fsck`
 - **Devices**: xHCI USB with hubs and hotplug, PS/2 and USB keyboards, framebuffer and serial consoles, RTC with time zones
-- **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `nano`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
+- **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `edit`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
 ## Try it
 
 You don't need to build MachOS from source to try it out! Prebuilt ISO images are available on the project's GitHub Releases page.

@@ -23,7 +23,7 @@ tools = ["calc", "config", "date", "dmesg", "events", "free", "hello", "kill", "
 tools = ["adduser", "usermod", "id", "whoami"]
 
 [package.editors]
-tools = ["edit", "less", "nano"]
+tools = ["edit", "less"]
 
 [package.installer]
 tools = ["install"]

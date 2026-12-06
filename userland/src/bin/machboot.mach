@@ -8,7 +8,7 @@
 #   machboot cmdline N [TEXT...]      entry N's kernel command line
 #   machboot add NAME [KERNEL [INITRD [CMDLINE...]]]   a new entry
 #   machboot remove N                 drop entry N
-#   machboot edit                     open the file in nano
+#   machboot edit                     open the file in edit
 #   machboot ensure NAME KERNEL [INITRD]   add that entry unless one has NAME
 #   machboot update                   put /boot/BOOTX64.EFI (the machboot
 #                                     programs here) on the EFI partition,
@@ -140,7 +140,7 @@ fun save() u64 {
         ret fail(abi.err_name(h));
     }
     put(h, "# machboot, the MachOS boot loader. `machboot` changes this file (or edit\n\0");
-    put(h, "# it with nano). entries are numbered from 1 in the order written here\n\0");
+    put(h, "# it with edit). entries are numbered from 1 in the order written here\n\0");
     put(h, "timeout \0");
     put_num(h, timeout);
     put(h, "\ndefault \0");
@@ -386,9 +386,9 @@ fun main(argc: u64, argv: **u8) u64 {
     }
     if (io.streq(cmd, "edit\0") != 0) {
         var a: [64]u8;
-        io.copy(?a[0], "nano\0", 5);
+        io.copy(?a[0], "edit\0", 5);
         io.copy(?a[5], PATH, io.len(PATH) + 1);
-        ret run("/bin/nano\0", ?a[0], 5 + io.len(PATH) + 1);
+        ret run("/bin/edit\0", ?a[0], 5 + io.len(PATH) + 1);
     }
     if (io.streq(cmd, "install\0") != 0 && argc == 3) { ret install(argv[2]); }
     if (io.streq(cmd, "update\0") != 0 && argc == 2) { ret update_esp(); }
