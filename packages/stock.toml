@@ -17,7 +17,7 @@ configs = ["network.conf"]
 tools = ["fsck", "gpt", "mkext2", "mkfat", "mount", "partname", "sync", "umount"]
 
 [package.sysutils]
-tools = ["calc", "config", "date", "dmesg", "events", "free", "hello", "kill", "neofetch", "poweroff", "ps", "reboot", "shutdown", "top", "tty", "uname", "uptime"]
+tools = ["config", "date", "dmesg", "events", "free", "hello", "kill", "poweroff", "ps", "reboot", "shutdown", "top", "tty", "uname", "uptime"]
 
 [package.accounts]
 tools = ["adduser", "usermod", "id", "whoami"]

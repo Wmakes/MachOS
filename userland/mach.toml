@@ -84,14 +84,6 @@ targets = ["machos"]
 link = []
 need = []
 
-[artifact.calc]
-kind = "bin"
-entry = "bin/calc.mach"
-out = "{project.work}/bin/calc"
-targets = ["machos"]
-link = []
-need = []
-
 [artifact.cat]
 kind = "bin"
 entry = "bin/cat.mach"
@@ -440,14 +432,6 @@ need = []
 kind = "bin"
 entry = "bin/nc.mach"
 out = "{project.work}/bin/nc"
-targets = ["machos"]
-link = []
-need = []
-
-[artifact.neofetch]
-kind = "bin"
-entry = "bin/neofetch.mach"
-out = "{project.work}/bin/neofetch"
 targets = ["machos"]
 link = []
 need = []

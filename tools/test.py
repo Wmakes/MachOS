@@ -1256,16 +1256,15 @@ TESTS = [
       "keys:echo again<ret>", "wait:" + P],
      ["usb: 1 xhci controller(s), 0 keyboard(s)", "plugged_in\nroot", "via_hub\nroot", "again\nroot"]),
 
-    # 0.7.1's programs on four cores: tar and gzip round trip, calc, dmesg,
+    # core programs on four cores: tar and gzip round trip, dmesg,
     # top, time, history
     ("new-tools", False, True,
      ["--qemu=-smp", "--qemu=4", "wait:" + P,
-      "send:calc 2+3*4; calc '(1<<40) / 3'; calc 7 % -3\\n", "wait:" + P,
       "send:cp -r /etc /tmp/e; tar -cf /tmp/e.tar /tmp/e; gzip /tmp/e.tar; ls /tmp\\n", "wait:" + P,
       "send:mkdir /root/x; cd /root/x; gunzip -c /tmp/e.tar.gz | tar -xvf -; diff /etc/motd tmp/e/motd && echo same\\n", "wait:" + P,
       "send:gzip -c /bin/ls > /root/ls.gz; gunzip /root/ls.gz; test \"$(sha256sum < /bin/ls)\" = \"$(sha256sum < /root/ls)\" && echo binsame\\n", "wait:" + P,
-      "send:dmesg | grep smp; top -n 1 | grep cpu3; time true; history | grep -c calc\\n", "wait:" + P],
-     ["14", "366503875925", "1\n", "e.tar.gz", "tmp/e/motd", "same", "binsame", "smp: 4 cpu(s)", "cpu3", "real", "\n2\n"]),
+      "send:dmesg | grep smp; top -n 1 | grep cpu3; time true; history | grep -c binsame\\n", "wait:" + P],
+     ["e.tar.gz", "tmp/e/motd", "same", "binsame", "smp: 4 cpu(s)", "cpu3", "real", "\n2\n"]),
 
     # machboot's settings, changed inside MachOS, take effect on the next boot
     ("machboot-config", False, True,
@@ -1448,7 +1447,7 @@ TESTS = [
     ("proc", False, False,
      ["wait:" + P, "send:cat /proc/version; head -2 /proc/meminfo; cat /proc/self/status; ls /proc/sys/kernel; cat /proc/stat\\n",
       "wait:" + P,
-      "send:uname -a; free; uptime; ps; df; id; whoami; tty; neofetch | grep -c Memory\\n", "wait:" + P],
+      "send:uname -a; free; uptime; ps; df; id; whoami; tty; grep -c MemTotal /proc/meminfo\\n", "wait:" + P],
      ["MachOS version 0.9.5", "MemTotal:", "Name:", "cat", "Uid:", "hostname", "cpu0",
       "MachOS 0.9.5 x86_64 on machos", "total", "processes", "PID", "init", "Filesystem", "/dev/sda2",
       "uid=0(root)", "root", "/dev/tty1", "1"]),
