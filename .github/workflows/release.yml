@@ -29,10 +29,10 @@ on:
         type: boolean
         default: true
       mach_version:
-        description: "Mach compiler version (empty = supported 6.10.1)"
+        description: "Mach compiler version (empty = latest stable release)"
         required: false
         type: string
-        default: "6.10.1"
+        default: ""
 
 permissions:
   contents: read
