@@ -194,7 +194,7 @@ pub fun check_pause() {
 #[naked]
 #[symbol("first_entry")]
 fun first_entry() {
-    asm x86_64 {
+    asm x86-64 {
         call bkl_unlock
         jmp isr_return
     }
@@ -261,7 +261,7 @@ pub fun thread_count(p: *Proc) u64 {
 #[naked]
 #[symbol("switch_to")]
 fun switch_to(from: *u64, to: u64) {
-    asm x86_64 {
+    asm x86-64 {
         push rbp
         push rbx
         push r12

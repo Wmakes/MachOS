@@ -1,7 +1,7 @@
 # byte copies and fills
 
 pub fun copy(dst: u64, src: u64, n: u64) {
-    asm x86_64 {
+    asm x86-64 {
         mov rdi, {dst}
         mov rsi, {src}
         mov rcx, {n}
@@ -10,7 +10,7 @@ pub fun copy(dst: u64, src: u64, n: u64) {
 }
 
 pub fun fill(dst: u64, v: u8, n: u64) {
-    asm x86_64 {
+    asm x86-64 {
         mov rdi, {dst}
         mov al, {v}
         mov rcx, {n}

@@ -100,7 +100,7 @@ test memory__untouched_ranges_reuse_zeroing_and_exhaustion {
 #[naked]
 #[symbol("_start")]
 fun start() {
-    asm x86_64 {
+    asm x86-64 {
         mov rdi, [rsp]
         lea rsi, [rsp + 8]
         and rsp, -16

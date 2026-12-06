@@ -8,7 +8,7 @@ use env: sdk.env;
 #[naked]
 #[symbol("sys_call")]
 pub fun raw(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) u64 {
-    asm x86_64 {
+    asm x86-64 {
         mov rax, rdi
         mov rdi, rsi
         mov rsi, rdx
@@ -144,7 +144,7 @@ pub fun killpg(group: u64, sig: u64) u64 { ret raw(abi.KILL, 0 - group, sig, 0, 
 #[naked]
 #[symbol("sdk_sigreturn")]
 fun restorer() {
-    asm x86_64 {
+    asm x86-64 {
         mov eax, 41
         syscall
     }

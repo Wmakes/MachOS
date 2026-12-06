@@ -98,7 +98,7 @@ fun bits8(n: *Nic, off: u64, clear: u8, set: u8) {
 # x86 coherent DMA still needs ordering before transferring ownership or
 # ringing a doorbell, and after observing device completion.
 fun barrier() {
-    asm x86_64 { mfence }
+    asm x86-64 { mfence }
 }
 
 fun wait32(n: *Nic, off: u64, mask: u32, want: u32) u8 {

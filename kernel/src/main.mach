@@ -296,7 +296,7 @@ fun put32(at: u64, v: u64) { @(at::*u32) = (v & 0xFFFFFFFF)::u32; }
 #[naked]
 #[symbol("ap_entry64")]
 fun ap_entry64() {
-    asm x86_64 {
+    asm x86-64 {
         mov rax, [ap_cr3]
         mov cr3, rax
         call ap_main
@@ -624,7 +624,7 @@ fun mount_root() {
 #[naked]
 #[symbol("_start")]
 fun start() {
-    asm x86_64 {
+    asm x86-64 {
         lea rsp, [boot_stack]
         add rsp, 65536
         call kmain

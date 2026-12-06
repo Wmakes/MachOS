@@ -64,12 +64,12 @@ pub fun begin_work(kind: u64) u8 {
     work_credentials[c] = vfs.credentials();
     vfs.set_cred(0, 0);
     smp.unlock();
-    asm x86_64 { sti }
+    asm x86-64 { sti }
     ret 1;
 }
 
 pub fun end_work() {
-    asm x86_64 { cli }
+    asm x86-64 { cli }
     smp.lock();
     proc.entered();
     val c: u64 = smp.me();
