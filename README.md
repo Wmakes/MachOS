@@ -124,31 +124,31 @@ You need the [Mach compiler](https://github.com/briar-systems/mach) (version **6
 **Arch Linux / Manjaro / EndeavourOS**
 
 ```bash
-sudo pacman -S lld gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
+sudo pacman -S gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
 ```
 
 **Debian / Ubuntu / Linux Mint**
 
 ```bash
-sudo apt install lld gdisk e2fsprogs mtools xorriso qemu-system-x86 ovmf python3
+sudo apt install gdisk e2fsprogs mtools xorriso qemu-system-x86 ovmf python3
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install lld gdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python3
+sudo dnf install gdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python3
 ```
 
 **openSUSE Tumbleweed / Leap**
 
 ```bash
-sudo zypper install lld gptfdisk e2fsprogs mtools xorriso qemu-x86 ovmf python3
+sudo zypper install gptfdisk e2fsprogs mtools xorriso qemu-x86 ovmf python3
 ```
 
 **Alpine Linux**
 
 ```bash
-sudo apk add lld gptfdisk e2fsprogs mtools xorriso qemu-system-x86_64 ovmf python3 bash
+sudo apk add gptfdisk e2fsprogs mtools xorriso qemu-system-x86_64 ovmf python3 bash
 ```
 
 Package names and availability may vary depending on your distribution and version. Some systems may require additional repositories or packages.

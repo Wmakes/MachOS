@@ -167,7 +167,7 @@ fun menu() {
     }
 }
 
-#[symbol("mainCRTStartup")]
+#[symbol("efi_main")]
 fun efi_main(image: u64, table: *efi.SystemTable) u64 {
     efi.init(image, table);
     efi.screen(?cols, ?rows);

@@ -92,8 +92,8 @@ jobs:
       - name: install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y lld gdisk e2fsprogs mtools xorriso python3
-          command -v lld-link sgdisk mke2fs debugfs mcopy xorriso
+          sudo apt-get install -y gdisk e2fsprogs mtools xorriso python3
+          command -v sgdisk mke2fs debugfs mcopy xorriso
 
       - name: install mach
         uses: ./.github/actions/setup-mach
@@ -106,7 +106,6 @@ jobs:
           mach info
           python3 tools/test_deps.py
           python3 tools/test_cabundle.py
-          python3 tools/test_machboot.py
           mach dep pull kernel
           mach test kernel -t host -p release -a ethernet-tests -a memory-tests -a console-tests -a drbg-tests
 
