@@ -3,6 +3,7 @@
 use A: std.allocator;
 use std.allocator.page;
 use std.memory.buffers;
+use secret_memory: std.memory.secret;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -26,6 +27,9 @@ pub rec Harness {
 # the class shape the documentation recommends: 512 B, 4 KiB and one record,
 # each plain and secret, and a secret class that holds one cipher context
 pub fun make(harness: *Harness, global: usize, budget: usize) bool {
+    # MachOS has no page-locking syscall; explicitly accept resident,
+    # guarded and wiped storage without an OS locking guarantee.
+    secret_memory.accept_unlocked();
     var made: err[A.Error] = page.make(?harness.backing);
     if (sel made.err) { ret false; }
     val sizes: [3]usize = [3]usize{512, 4096, 17408};

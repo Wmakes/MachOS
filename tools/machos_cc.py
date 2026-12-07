@@ -23,7 +23,9 @@ def main():
         return
     if any(arg in rest for arg in ('-shared', '--shared', '-pie', '-m32', '-mx32')):
         parser.error('this port currently supports static x86_64 executables only')
-    command = [compiler, '-ffreestanding', '-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__',
+    # Applications have a hosted libc, including C++'s special main linkage.
+    # Startup objects and libraries are still supplied explicitly below.
+    command = [compiler, '-fhosted', '-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__',
                '-nostdinc']
     if args.cxx:
         command += ['-nostdinc++', '-isystem', str(root / 'usr/include/c++/v1')]

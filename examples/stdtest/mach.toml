@@ -42,6 +42,24 @@ need = []
 [dep.std]
 path = "../../deps/machos-std"
 
+[dep.crypto]
+path = "../../deps/mach-crypto"
+
+[dep.encoding]
+path = "../../deps/mach-encoding"
+
+[dep.deflate]
+path = "../../deps/mach-deflate"
+
+[dep.toml]
+path = "../../deps/mach-toml"
+
+[dep.json]
+path = "../../deps/mach-json"
+
+[dep.math]
+path = "../../deps/mach-math"
+
 # runs a mach test dispatcher (mach test -o) once per test index, each in its
 # own process with a time limit: std's own tests on MachOS
 [artifact.runtests]

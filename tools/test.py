@@ -277,7 +277,11 @@ def with_mpm_repository(system=False):
                             size=target.stat().st_size, installed_size=sum(len(data) if dest != "/boot/kernel.elf" or kernel is None else len(kernel) for dest,_,data,_ in entries),
                             sha256=hashlib.sha256(target.read_bytes()).hexdigest(), protected=meta["protected"], url="https://tls.test:9443/mpm/redirect/" + filename,
                             signature_url="https://tls.test:9443/mpm/assets/" + filename + ".sig", dependencies=[dep["name"] + " " + dep["version"] for dep in meta.get("dependencies", [])]))
-    stock_paths = sorted((Path(ROOT) / "out" / PROFILE[0] / "packages").glob("*-x86_64.mpa"))
+    # Older builds and optional archives may share this output directory.
+    groups = tomllib.loads((Path(ROOT) / "packages/stock.toml").read_text())["package"]
+    stock_paths = [Path(ROOT) / "out" / PROFILE[0] / "packages" /
+                   (name + "-" + group.get("version", OS_VERSION) + "-x86_64.mpa")
+                   for name, group in sorted(groups.items())]
     for path in stock_paths:
         stock(path)
     package("mpm-helper", "1.0.0", {"/opt/mpm/mpm-helper": b"dependency fetched\n"})
@@ -387,12 +391,54 @@ def with_stdtest():
 STD_SUITE = []
 
 
+def test_std_source():
+    """Use explicit unlocked secret storage in disposable unit-test processes.
+
+    MachOS has no page-locking syscall. These suites exercise allocation and
+    protocol behavior; they do not establish locked-memory guarantees.
+    Keep the policy in an isolated runtime copy, never the pinned submodule.
+    """
+    import shutil
+    source = Path(ROOT) / "deps/machos-std"
+    target = Path(ROOT) / "out/headless/test-std"
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "dep", "out"))
+    runtime = target / "src/runtime/machos.mach"
+    text = runtime.read_text()
+    imported = "use std.runtime.native.view;"
+    initialized = "    os._envp = _rt_envp;"
+    if text.count(imported) != 1 or text.count(initialized) != 1:
+        raise RuntimeError("test runtime policy insertion points changed")
+    runtime.write_text(text.replace(imported, imported + "\nuse test_secrets: std.memory.secret;")
+                      .replace(initialized, initialized + "\n    test_secrets.accept_unlocked();"))
+    return target
+
+
+def std_test_project():
+    import shutil
+    original = Path(ROOT) / "examples/stdtest"
+    project = Path(ROOT) / "out/headless/stdtest-project"
+    project.mkdir(parents=True, exist_ok=True)
+    std_source = test_std_source()
+    manifest = (original / "mach.toml").read_text()
+    for name in ("std", "crypto", "encoding", "deflate", "toml", "json", "math"):
+        path = std_source if name == "std" else Path(ROOT) / "deps" / ("mach-" + name)
+        manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
+                                   '[dep.' + name + ']\npath = "' + str(path) + '"\n\n',
+                                   manifest, count=1)
+        if changed != 1:
+            raise RuntimeError("std test project has no " + name + " dependency")
+    (project / "mach.toml").write_text(manifest)
+    shutil.copytree(original / "src", project / "src", dirs_exist_ok=True)
+    return str(project)
+
+
 def with_stdsuite():
     """Build std's supported module tests and keep their index/name mapping."""
     p = PROFILE[0]
     subprocess.run(["tools/mkimage.sh", p, "--fresh"], cwd=ROOT, check=True,
                    stdout=subprocess.PIPE)
-    project = os.path.join(ROOT, "examples", "stdtest")
+    project = std_test_project()
     subprocess.run(["mach", "dep", "pull", "."], cwd=project, check=True)
     subprocess.run(["mach", "build", ".", "-a", "runtests", "-t", "machos", "-p", p],
                    cwd=project, check=True)
@@ -420,7 +466,7 @@ def with_stdsuite():
     for platform in ("darwin", "windows"):
         shutil.copytree(os.path.join(ROOT, "deps", "machos-std", "src", "system", "os", platform),
                         os.path.join(fixtures, "src", "system", "os", platform))
-    put_test_tree(fixtures, "/home/stdtest")
+    put_test_tree(fixtures, "/root/std-fixtures")
     with open(os.path.join(ROOT, "out", "headless", "stdtest-tests.txt"), "w") as f:
         f.write("".join(f"{i} {name}\n" for i, name in enumerate(STD_SUITE)))
 
@@ -428,24 +474,21 @@ def with_stdsuite():
 TLS_SUITE = []
 
 def tls_test_project():
-    """Prepare the patched test copy while leaving dependency submodules pristine."""
-    # Apply the documented upstream test correction in an isolated source copy.
-    # The submodule checkouts retain the exact shipped upstream revisions.
+    """Prepare an isolated upstream test copy, leaving submodules pristine."""
     import shutil
     original = os.path.join(ROOT, "examples", "tlstest")
     project = os.path.join(ROOT, "out", "headless", "tlstest-project")
     os.makedirs(project, exist_ok=True)
     tls_source = os.path.join(project, "sources", "tls")
+    std_source = test_std_source()
     shutil.rmtree(tls_source, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "deps", "mach-tls"), tls_source,
                     ignore=shutil.ignore_patterns(".git", "dep", "out"))
-    subprocess.run(["git", "apply", "--directory", os.path.relpath(tls_source, ROOT),
-                    "tools/patches/mach-tls-pki-0.4-tests.patch"], cwd=ROOT, check=True)
     with open(os.path.join(original, "mach.toml")) as source:
         manifest = source.read()
-    for name in ("std", "crypto", "pki", "tls", "http"):
+    for name in ("std", "crypto", "pki", "tls", "http", "encoding"):
         repository = "machos-std" if name == "std" else "mach-" + name
-        path = tls_source if name == "tls" else os.path.join(ROOT, "deps", repository)
+        path = tls_source if name == "tls" else str(std_source) if name == "std" else os.path.join(ROOT, "deps", repository)
         manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
                                    '[dep.' + name + ']\npath = "' + path + '"\n\n',
                                    manifest, count=1)
@@ -550,7 +593,7 @@ def tlssuite_steps():
     for group in groups:
         steps.append(f"send:runtests /bin/tlstest {group[0]} {group[-1]}\\n")
         for i in group:
-            steps.append(rf"wait:(?:ok {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
+            steps.append(rf"wait:(?:ok {i}|SKIP {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
         steps += ["wait:runtests:", "wait:" + P]
     return steps
 
@@ -558,10 +601,11 @@ def tlssuite_steps():
 def stdsuite_steps():
     # Permission regressions must run as an ordinary owner, not uid 0.
     steps = ["wait:" + P, "send:adduser stdtest\\n", "wait:New password: ", "send:stdtest\\n", "wait:Again: ", "send:stdtest\\n", "wait:" + P,
+             "send:cp -r /root/std-fixtures/src /home/stdtest/src\\n", "wait:" + P,
              "send:su stdtest\\n", r"wait:stdtest@[^\r\n :]+:[^\r\n]*[$] ",
              f"send:cd /home/stdtest; runtests /bin/stdsuite 0 {len(STD_SUITE) - 1}\\n"]
     for i in range(len(STD_SUITE)):
-        steps.append(rf"wait:(?:ok {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
+        steps.append(rf"wait:(?:ok {i}|SKIP {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
     return steps + ["wait:runtests:", "wait:" + P]
 
 
@@ -942,6 +986,7 @@ def https_server():
         HTTP_SERVER.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+    subprocess.run(["mach", "dep", "pull", "examples/tlstest"], cwd=ROOT, check=True)
     subprocess.run(["mach", "build", "examples/tlstest", "-a", "dns-proxy", "-t", "machos",
                     "-p", PROFILE[0]], cwd=ROOT, check=True)
     proxy = os.path.join(ROOT, "examples", "tlstest", "out", "machos", PROFILE[0], "dns-proxy")
@@ -1241,6 +1286,7 @@ TESTS = [
     # six terminals: log in on tty2 with the keyboard, then back to tty1
     ("terminals", False, False,
      ["wait:" + P, "keys:<alt-f2>", "sleep:0.5", "keys:root<ret>", "sleep:1.5",
+      "keys:machos<ret>", "sleep:0.8",
       "keys:tty > /tmp/which<ret>", "sleep:0.5", "keys:<alt-f1>", "sleep:0.3",
       "send:cat /tmp/which; ps | grep -c login\\n", "wait:" + P],
      ["/dev/tty2", "\n4"]),
@@ -1353,9 +1399,9 @@ TESTS = [
       "wait:" + P,
       "send:seq 1 6 > /tmp/a; printf '1\\\\n2\\\\nX\\\\n4\\\\n5\\\\n6\\\\n' > /tmp/b; diff /tmp/a /tmp/b; echo diff=$?\\n",
       "wait:diff=", "wait:" + P,
-      "send:find / -name '*.conf'; ls /etc | xargs echo got; seq 1 50 | tail -2 | tee /tmp/t | wc -l; basename /a/b.txt .txt; df\\n",
+      "send:find / -name '*.conf'; ls /etc | sort | xargs echo got; seq 1 50 | tail -2 | tee /tmp/t | wc -l; basename /a/b.txt .txt; df\\n",
       "wait:" + P],
-     ["APPLE", "FIG", "PEAR", "20", "19", "-3", "+X", "diff=1", "/boot/machboot.conf", "group hosts login.conf motd mpm/ mpm.conf network.conf passwd se.conf services sh.conf shadow ssl/ system.conf time.conf wget.conf",
+     ["APPLE", "FIG", "PEAR", "20", "19", "-3", "+X", "diff=1", "/boot/machboot.conf", "group hosts login.conf motd mpm.conf mpm/ network.conf passwd se.conf services sh.conf shadow ssl/ system.conf time.conf wget.conf",
       "      2", "b", "/dev/sda2", "%"]),
 
     ("jobs-and-ctrl-c", False, False,
@@ -1485,7 +1531,7 @@ TESTS = [
 
     ("ethernet-unsupported", False, False,
      ["--qemu=-nic", "--qemu=none", "--qemu=-netdev", "--qemu=user,id=lan",
-      "--qemu=-device", "--qemu=virtio-net-pci,netdev=lan", "wait:" + P,
+      "--qemu=-device", "--qemu=rtl8139,netdev=lan", "wait:" + P,
       "send:ping -c 1 127.0.0.1\\n", "wait:packet loss", "wait:" + P],
      ["ethernet: 0 device(s) ready", "64 bytes from 127.0.0.1", "0% packet loss"]),
 
@@ -1493,7 +1539,7 @@ TESTS = [
     # first registered card for DHCP and traffic through the shared contract.
     ("ethernet-discovery", False, False,
      ["--qemu=-nic", "--qemu=none", "--qemu=-netdev", "--qemu=user,id=unknown",
-      "--qemu=-device", "--qemu=virtio-net-pci,netdev=unknown",
+      "--qemu=-device", "--qemu=rtl8139,netdev=unknown",
       "--qemu=-netdev", "--qemu=user,id=lan", "--qemu=-device", "--qemu=e1000,netdev=lan",
       "--qemu=-netdev", "--qemu=user,id=lan2", "--qemu=-device", "--qemu=e1000e,netdev=lan2",
       "wait:" + P, "send:sleep 2; ip; ping -c 2 10.0.2.2\\n", "wait:" + P],
@@ -1627,8 +1673,8 @@ TESTS = [
      ["rescue mode", "root: initrd in memory", "bin/", "/dev/sda2:", "rc="]),
     ("shutdown-clean", True, False,
      ["--post", lambda: "" if "clean" in root_state(disk()) and "not clean" not in root_state(disk()) else "root not clean after poweroff",
-      "wait:" + P, "send:echo hi > /tmp/z; poweroff\\n", "wait:power: off", "sleep:1"],
-     ["power: off"]),
+      "wait:" + P, "send:echo hi > /tmp/z; poweroff\\n", "shutdown:"],
+     []),
 
     ("install-guards", False, True,
      ["--disk2", "blank:" + os.path.join(ROOT, "out/headless/install-guard.img"),
@@ -1938,7 +1984,8 @@ for index, (name, keep, fsck, steps, expect) in enumerate(TESTS):
 
 
 def run(name, keep, fsck, steps, expect, profile):
-    cmd = [os.path.join(ROOT, "tools/headless.py"), "-p", profile, "-t", "60" if name.startswith("mpm") or name in ("admin", "password-migration", "install") else "240"]
+    timeout = "30" if name == "shutdown-clean" else "60" if name.startswith("mpm") or name in ("admin", "password-migration", "install") else "240"
+    cmd = [os.path.join(ROOT, "tools/headless.py"), "-p", profile, "-t", timeout]
     if keep:
         cmd.append("--keep")
     if fsck:
@@ -2036,28 +2083,29 @@ def run(name, keep, fsck, steps, expect, profile):
     if name == "tlstest":
         selected = [i for i, label in enumerate(TLS_SUITE)
                     if label.startswith(("crypto.", "pki.", "tls.", "http."))]
-        results = list(re.finditer(r"^(ok|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
-        failures = [match for match in results if match[1] != "ok"]
+        results = list(re.finditer(r"^(ok|SKIP|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
+        failures = [match for match in results if match[1] in ("FAIL", "HANG")]
         for match in failures:
             print(f"     | {match[1]} {match[2]} {TLS_SUITE[int(match[2])]}{match[3]}", flush=True)
-        summary = f"upstream libraries: {len(results) - len(failures)} passed, " + \
+        summary = f"upstream libraries: {sum(match[1] == 'ok' for match in results)} passed, " + \
                   f"{sum(match[1] == 'FAIL' for match in failures)} failed, " + \
-                  f"{sum(match[1] == 'HANG' for match in failures)} hung"
+                  f"{sum(match[1] == 'HANG' for match in failures)} hung, " + \
+                  f"{sum(match[1] == 'SKIP' for match in results)} skipped"
         print("     | " + summary, flush=True)
         if failures or len(results) != len(selected):
             problems.append(summary + f" ({len(results)}/{len(selected)} completed)")
     if name in ("stdtest", "socket-kernel", "socket-kernel-smp"):
         suite = STD_SUITE if name == "stdtest" else KERNEL_SUITE
-        results = list(re.finditer(r"^(ok|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
-        failures = [match for match in results if match[1] != "ok"]
+        results = list(re.finditer(r"^(ok|SKIP|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
+        failures = [match for match in results if match[1] in ("FAIL", "HANG")]
         for match in failures:
             index = int(match[2])
             label = suite[index] if index < len(suite) else "unknown test"
             print(f"     | {match[1]} {index} {label}{match[3]}", flush=True)
-        summary = re.search(r"runtests: (\d+) passed, (\d+) failed, (\d+) hung", out)
+        summary = re.search(r"runtests: (\d+) passed, (\d+) failed, (\d+) hung, (\d+) skipped", out)
         if summary:
             print("     | " + summary[0], flush=True)
-            completed = sum(int(summary[i]) for i in (1, 2, 3))
+            completed = sum(int(summary[i]) for i in (1, 2, 3, 4))
             indices = [int(match[2]) for match in results]
             if (completed != len(suite) or indices != list(range(len(suite)))
                     or failures or int(summary[2]) or int(summary[3])):

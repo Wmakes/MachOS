@@ -22,3 +22,9 @@
 [submodule "deps/mach-encoding"]
 	path = deps/mach-encoding
 	url = https://github.com/briar-systems/mach-encoding.git
+[submodule "deps/mach-json"]
+	path = deps/mach-json
+	url = https://github.com/briar-systems/mach-json.git
+[submodule "deps/mach-math"]
+	path = deps/mach-math
+	url = https://github.com/briar-systems/mach-math.git

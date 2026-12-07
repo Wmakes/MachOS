@@ -6,16 +6,17 @@ compatibility or a compiler that runs inside MachOS.
 
 ## Build and use
 
-The host needs GCC/G++ 14 or newer, Python 3.11+, Git, Meson 1.3+, Ninja and
+The host needs Clang/Clang++ 19 or newer, Python 3.11+, Git, Meson 1.3+, Ninja and
 CMake 3.24+. The normal MachOS/QEMU prerequisites are needed for guest tests.
-`CC` and `CXX` may name alternate GCC/G++ executables; use matching versions.
+Set `CC` and `CXX` to matching compiler versions (CI uses `clang-19` and
+`clang++-19`). GCC 14 lacks builtins used by the pinned libc++ headers.
 The first build downloads immutable revisions from `sources.toml`. Subsequent
 builds reuse the sources under `out/libc/sources`.
 
 From the repository root:
 
 ```sh
-python3 tools/libc.py --examples
+CC=clang CXX=clang++ python3 tools/libc.py --examples
 out/libc/debug/bin/x86_64-machos-cc hello.c -o hello
 out/libc/debug/bin/x86_64-machos-c++ -std=c++20 hello.cpp -o hello-cxx
 python3 tools/test.py mlibc socket-kernel socket-kernel-smp

@@ -51,6 +51,9 @@ path = "../../deps/mach-tls"
 [dep.http]
 path = "../../deps/mach-http"
 
+[dep.encoding]
+path = "../../deps/mach-encoding"
+
 [target.linux-x86_64]
 arch = "x86_64"
 sys = "linux"

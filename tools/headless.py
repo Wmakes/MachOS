@@ -19,6 +19,7 @@ steps run in order:
                  <x 900> holds x down for 900 ms
   mon:COMMAND    a QEMU monitor command (device_add, device_del, ...)
   sleep:SECONDS  pause
+  shutdown:      wait for QEMU to report guest shutdown
   shot:PATH      save a PNG screenshot of the framebuffer
 
 The whole serial log is printed at the end. Exit status is 1 if a wait
@@ -163,11 +164,16 @@ def main():
         def monitor(cmd):
             m.sendall((cmd + "\n").encode())
             time.sleep(0.05)
+            response = bytearray()
             try:
-                while m.recv(4096):
-                    pass
+                while True:
+                    chunk = m.recv(4096)
+                    if not chunk:
+                        break
+                    response.extend(chunk)
             except OSError:
                 pass
+            return response.decode(errors="replace")
 
         mark = 0
 
@@ -215,6 +221,12 @@ def main():
                     time.sleep(0.05)
                 if status:
                     break
+            elif kind == "shutdown":
+                end = time.time() + a.timeout
+                while "shutdown" not in monitor("info status"):
+                    if time.time() > end:
+                        raise RuntimeError("timed out waiting for guest shutdown")
+                    time.sleep(0.05)
             elif kind == "login":
                 user, password = arg.split(":", 1)
                 wait_for("(?:login|logowanie): ")

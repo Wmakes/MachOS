@@ -4,6 +4,8 @@ add_executable(mlibc-c c-smoke.c)
 set_target_properties(mlibc-c PROPERTIES C_STANDARD 11)
 add_executable(mlibc-cxx cxx-smoke.cpp)
 set_target_properties(mlibc-cxx PROPERTIES CXX_STANDARD 20)
+set_source_files_properties(c-smoke.c cxx-smoke.cpp PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../../tools/machos_cc.py")
 # The runtime libraries may be optimized; regression assertions must still run.
 target_compile_options(mlibc-c PRIVATE -UNDEBUG)
 target_compile_options(mlibc-cxx PRIVATE -UNDEBUG)

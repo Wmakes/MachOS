@@ -1339,6 +1339,14 @@ fun main(argc: u64, argv: **u8) u64 {
     }
     var src: u64 = abi.STDIN;
     if (argc > 2 && io.streq(argv[1], "-c\0") != 0) {
+        # Arguments after the command supply $0, $1, ... just as a script does.
+        if (argc > 3) {
+            params = ?argv[3];
+            nparams = argc - 3;
+        } or {
+            params = argv;
+            nparams = 1;
+        }
         run_string(argv[2], io.len(argv[2]));
         ret status;
     }
