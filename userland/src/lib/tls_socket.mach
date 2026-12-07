@@ -2,6 +2,7 @@
 # interop adapter; cryptography and certificate policy remain in mach-tls/PKI.
 use crypto.contracts;
 use crypto.secret;
+use system_entropy: crypto.system.entropy;
 use pki.cert;
 use A: std.allocator;
 use std.allocator.page;
@@ -193,7 +194,7 @@ pub fun open(socket: *tcp.Stream, hostname: *u8, trust: *cert.TrustStore) bool {
     last_error = error.INTERNAL_ERROR;
     val made: err[A.Error] = page.make(?pages);
     if (sel made.err) { ret false; }
-    val started: err[io_error.Error] = io_runtime.make(?runtime, ?pages, 16);
+    val started: err[io_error.Error] = io_runtime.init(?runtime, ?pages, 16);
     if (sel started.err) { ret false; }
     lower_state = BlockingTransport{runtime: ?runtime, stream: socket};
     lower = transport.Transport{runtime: ?runtime, context: (?lower_state)::ptr,
@@ -214,7 +215,7 @@ pub fun open(socket: *tcp.Stream, hostname: *u8, trust: *cert.TrustStore) bool {
     signatures[3] = tls13.RSA_PSS_RSAE_SHA256;
     signatures[4] = tls13.RSA_PSS_RSAE_SHA384;
     protocols[0] = config.ProtocolName{data: "http/1.1"::*u8, len: 8};
-    entropy = secret.system_entropy();
+    entropy = system_entropy.make();
     clock_source = clock.system();
     configuration = config.no_client_config();
     configuration.server_name = contracts.Bytes{data: hostname,
@@ -271,10 +272,10 @@ pub fun write(data: *u8, length: usize) i64 {
 # Release all per-connection plaintext and secret buffers before a redirect.
 pub fun destroy() {
     stream.destroy(?secure);
-    cancel.destroy(?scope);
+    cancel.dnit(?scope);
     pool.destroy(?memory);
     io_runtime.close(?runtime);
-    io_runtime.destroy(?runtime);
+    io_runtime.dnit(?runtime);
 }
 
 # Explain authentication failures without exposing transport implementation codes.

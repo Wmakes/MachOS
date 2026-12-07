@@ -117,7 +117,7 @@ test e1000__unsupported_devices_are_not_claimed {
 #[naked]
 #[symbol("_start")]
 fun start() {
-    asm x86_64 {
+    asm x86-64 {
         mov rdi, [rsp]
         lea rsi, [rsp + 8]
         and rsp, -16

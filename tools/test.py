@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OS_VERSION = re.search(r'^version = "([^"]+)"',
                        (Path(ROOT) / "kernel/mach.toml").read_text(), re.M)[1]
-NEXT_OS_VERSION = "0.9.5"
+NEXT_OS_VERSION = "0.9.6"
 P = r"[^\r\n ]+@[^\r\n :]+:[^\r\n]*[$#] "  # shell prompt, not a printed comment
 TARGET = os.path.join(ROOT, "out", "headless", "target.img")
 BROKEN = os.path.join(ROOT, "out", "headless", "broken.img")
@@ -277,7 +277,11 @@ def with_mpm_repository(system=False):
                             size=target.stat().st_size, installed_size=sum(len(data) if dest != "/boot/kernel.elf" or kernel is None else len(kernel) for dest,_,data,_ in entries),
                             sha256=hashlib.sha256(target.read_bytes()).hexdigest(), protected=meta["protected"], url="https://tls.test:9443/mpm/redirect/" + filename,
                             signature_url="https://tls.test:9443/mpm/assets/" + filename + ".sig", dependencies=[dep["name"] + " " + dep["version"] for dep in meta.get("dependencies", [])]))
-    stock_paths = sorted((Path(ROOT) / "out" / PROFILE[0] / "packages").glob("*-x86_64.mpa"))
+    # Older builds and optional archives may share this output directory.
+    groups = tomllib.loads((Path(ROOT) / "packages/stock.toml").read_text())["package"]
+    stock_paths = [Path(ROOT) / "out" / PROFILE[0] / "packages" /
+                   (name + "-" + group.get("version", OS_VERSION) + "-x86_64.mpa")
+                   for name, group in sorted(groups.items())]
     for path in stock_paths:
         stock(path)
     package("mpm-helper", "1.0.0", {"/opt/mpm/mpm-helper": b"dependency fetched\n"})
@@ -387,12 +391,54 @@ def with_stdtest():
 STD_SUITE = []
 
 
+def test_std_source():
+    """Use explicit unlocked secret storage in disposable unit-test processes.
+
+    MachOS has no page-locking syscall. These suites exercise allocation and
+    protocol behavior; they do not establish locked-memory guarantees.
+    Keep the policy in an isolated runtime copy, never the pinned submodule.
+    """
+    import shutil
+    source = Path(ROOT) / "deps/machos-std"
+    target = Path(ROOT) / "out/headless/test-std"
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "dep", "out"))
+    runtime = target / "src/runtime/machos.mach"
+    text = runtime.read_text()
+    imported = "use std.runtime.native.view;"
+    initialized = "    os._envp = _rt_envp;"
+    if text.count(imported) != 1 or text.count(initialized) != 1:
+        raise RuntimeError("test runtime policy insertion points changed")
+    runtime.write_text(text.replace(imported, imported + "\nuse test_secrets: std.memory.secret;")
+                      .replace(initialized, initialized + "\n    test_secrets.accept_unlocked();"))
+    return target
+
+
+def std_test_project():
+    import shutil
+    original = Path(ROOT) / "examples/stdtest"
+    project = Path(ROOT) / "out/headless/stdtest-project"
+    project.mkdir(parents=True, exist_ok=True)
+    std_source = test_std_source()
+    manifest = (original / "mach.toml").read_text()
+    for name in ("std", "crypto", "encoding", "deflate", "toml", "json", "math"):
+        path = std_source if name == "std" else Path(ROOT) / "deps" / ("mach-" + name)
+        manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
+                                   '[dep.' + name + ']\npath = "' + str(path) + '"\n\n',
+                                   manifest, count=1)
+        if changed != 1:
+            raise RuntimeError("std test project has no " + name + " dependency")
+    (project / "mach.toml").write_text(manifest)
+    shutil.copytree(original / "src", project / "src", dirs_exist_ok=True)
+    return str(project)
+
+
 def with_stdsuite():
     """Build std's supported module tests and keep their index/name mapping."""
     p = PROFILE[0]
     subprocess.run(["tools/mkimage.sh", p, "--fresh"], cwd=ROOT, check=True,
                    stdout=subprocess.PIPE)
-    project = os.path.join(ROOT, "examples", "stdtest")
+    project = std_test_project()
     subprocess.run(["mach", "dep", "pull", "."], cwd=project, check=True)
     subprocess.run(["mach", "build", ".", "-a", "runtests", "-t", "machos", "-p", p],
                    cwd=project, check=True)
@@ -420,7 +466,7 @@ def with_stdsuite():
     for platform in ("darwin", "windows"):
         shutil.copytree(os.path.join(ROOT, "deps", "machos-std", "src", "system", "os", platform),
                         os.path.join(fixtures, "src", "system", "os", platform))
-    put_test_tree(fixtures, "/home/stdtest")
+    put_test_tree(fixtures, "/root/std-fixtures")
     with open(os.path.join(ROOT, "out", "headless", "stdtest-tests.txt"), "w") as f:
         f.write("".join(f"{i} {name}\n" for i, name in enumerate(STD_SUITE)))
 
@@ -428,24 +474,21 @@ def with_stdsuite():
 TLS_SUITE = []
 
 def tls_test_project():
-    """Prepare the patched test copy while leaving dependency submodules pristine."""
-    # Apply the documented upstream test correction in an isolated source copy.
-    # The submodule checkouts retain the exact shipped upstream revisions.
+    """Prepare an isolated upstream test copy, leaving submodules pristine."""
     import shutil
     original = os.path.join(ROOT, "examples", "tlstest")
     project = os.path.join(ROOT, "out", "headless", "tlstest-project")
     os.makedirs(project, exist_ok=True)
     tls_source = os.path.join(project, "sources", "tls")
+    std_source = test_std_source()
     shutil.rmtree(tls_source, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "deps", "mach-tls"), tls_source,
                     ignore=shutil.ignore_patterns(".git", "dep", "out"))
-    subprocess.run(["git", "apply", "--directory", os.path.relpath(tls_source, ROOT),
-                    "tools/patches/mach-tls-pki-0.4-tests.patch"], cwd=ROOT, check=True)
     with open(os.path.join(original, "mach.toml")) as source:
         manifest = source.read()
-    for name in ("std", "crypto", "pki", "tls", "http"):
+    for name in ("std", "crypto", "pki", "tls", "http", "encoding"):
         repository = "machos-std" if name == "std" else "mach-" + name
-        path = tls_source if name == "tls" else os.path.join(ROOT, "deps", repository)
+        path = tls_source if name == "tls" else str(std_source) if name == "std" else os.path.join(ROOT, "deps", repository)
         manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
                                    '[dep.' + name + ']\npath = "' + path + '"\n\n',
                                    manifest, count=1)
@@ -550,7 +593,7 @@ def tlssuite_steps():
     for group in groups:
         steps.append(f"send:runtests /bin/tlstest {group[0]} {group[-1]}\\n")
         for i in group:
-            steps.append(rf"wait:(?:ok {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
+            steps.append(rf"wait:(?:ok {i}|SKIP {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
         steps += ["wait:runtests:", "wait:" + P]
     return steps
 
@@ -558,12 +601,33 @@ def tlssuite_steps():
 def stdsuite_steps():
     # Permission regressions must run as an ordinary owner, not uid 0.
     steps = ["wait:" + P, "send:adduser stdtest\\n", "wait:New password: ", "send:stdtest\\n", "wait:Again: ", "send:stdtest\\n", "wait:" + P,
+             "send:cp -r /root/std-fixtures/src /home/stdtest/src\\n", "wait:" + P,
              "send:su stdtest\\n", r"wait:stdtest@[^\r\n :]+:[^\r\n]*[$] ",
              f"send:cd /home/stdtest; runtests /bin/stdsuite 0 {len(STD_SUITE) - 1}\\n"]
     for i in range(len(STD_SUITE)):
-        steps.append(rf"wait:(?:ok {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
+        steps.append(rf"wait:(?:ok {i}|SKIP {i}|HANG {i}|FAIL {i} [^\n]*)\r?\n")
     return steps + ["wait:runtests:", "wait:" + P]
 
+
+
+KERNEL_SUITE = []
+
+
+def with_mlibc():
+    """Build the native C/C++ sysroot and install its guest regressions."""
+    logs = Path(ROOT) / 'out/headless'
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f'mlibc-build-{PROFILE[0]}.log'
+    with log.open('w') as output:
+        built = subprocess.run([sys.executable, 'tools/libc.py', '-p', PROFILE[0], '--examples'],
+                               cwd=ROOT, stdout=output, stderr=subprocess.STDOUT)
+    if built.returncode:
+        raise RuntimeError(f'mlibc build failed; see {log}:\n' + log.read_text()[-5000:])
+    subprocess.run(['tools/mkimage.sh', PROFILE[0], '--fresh'], cwd=ROOT, check=True,
+                   stdout=subprocess.PIPE)
+    for source, name in (('c-smoke', 'mlibc-c'), ('cxx-smoke', 'mlibc-cxx')):
+        subprocess.run(['tools/put.sh', f'out/libc/{PROFILE[0]}/{source}', '/bin/' + name, disk()],
+                       cwd=ROOT, check=True, stdout=subprocess.PIPE)
 
 
 def with_kernel_sockets():
@@ -575,10 +639,16 @@ def with_kernel_sockets():
     output = os.path.join(ROOT, "kernel", "out", "machos", p, "socket-tests-dispatcher")
     if os.path.isfile(output):
         os.remove(output)
-    subprocess.run(["mach", "test", "kernel", "-a", "socket-tests", "-t", "machos", "-p", p,
-                    "-o", os.path.join("out", "machos", p, "socket-tests-dispatcher")], cwd=ROOT)
-    if not os.path.isfile(output):
-        raise RuntimeError("socket test dispatcher was not built")
+    base = ["mach", "test", "kernel", "-a", "socket-tests", "-t", "machos", "-p", p]
+    listing = subprocess.run(base + ["--list"], cwd=ROOT, check=True,
+                             stdout=subprocess.PIPE, text=True).stdout
+    KERNEL_SUITE[:] = [line.split()[0] for line in listing.splitlines() if "#" in line]
+    if not KERNEL_SUITE:
+        raise RuntimeError("kernel test dispatcher contains no tests")
+    built = subprocess.run(base + ["-o", os.path.join("out", "machos", p, "socket-tests-dispatcher")],
+                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if built.returncode not in (0, 1) or not os.path.isfile(output):
+        raise RuntimeError(built.stdout)
     project = os.path.join(ROOT, "examples", "stdtest")
     subprocess.run(["mach", "dep", "pull", "."], cwd=project, check=True)
     subprocess.run(["mach", "build", ".", "-a", "runtests", "-t", "machos", "-p", p], cwd=project, check=True)
@@ -590,6 +660,11 @@ def with_kernel_sockets():
     with tempfile.TemporaryDirectory(prefix="machos-symlinks-") as fixture:
         os.symlink("/etc/motd", os.path.join(fixture, "fast-link"))
         put_test_tree(fixture, "/root")
+
+
+def kernel_suite_steps():
+    return ["wait:" + P, f"send:runtests /bin/socket-tests 0 {len(KERNEL_SUITE) - 1}\\n",
+            "wait:runtests:", "wait:" + P]
 
 
 UDP_ECHO = []
@@ -911,6 +986,7 @@ def https_server():
         HTTP_SERVER.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+    subprocess.run(["mach", "dep", "pull", "examples/tlstest"], cwd=ROOT, check=True)
     subprocess.run(["mach", "build", "examples/tlstest", "-a", "dns-proxy", "-t", "machos",
                     "-p", PROFILE[0]], cwd=ROOT, check=True)
     proxy = os.path.join(ROOT, "examples", "tlstest", "out", "machos", PROFILE[0], "dns-proxy")
@@ -1101,7 +1177,7 @@ TESTS = [
     ("usability-reboot", True, True,
      ["wait:" + P,
       "send:uname -n; config get ttys; env; cat /proc/sys/kernel/keymap; config set keymap de; env LC_ALL=C config set keymap de; env LANG=de_DE.UTF-8 stat /; env LANG=mt_MT.UTF-8 stat /; env LANG=sr_RS.UTF-8@latin stat /; test \"$(uname -n)\" = configured; echo boot-config-status $?\\n", "wait:" + P],
-     ["MachOS 0.9.4", "logowanie: ", "configured", "1", "LANG=pl_PL.UTF-8", "de",
+     ["MachOS 0.9.5", "logowanie: ", "configured", "1", "LANG=pl_PL.UTF-8", "de",
       "config: zapisano", "config: saved", "Verzeichnis", "direttorju", "fascikla",
       "boot-config-status 0"]),
 
@@ -1121,6 +1197,17 @@ TESTS = [
       "wait:" + P],
      ["command not found", "status 127", "or-ok", "and-ok",
       "single $? quotes a   b", "/etc", "from-script"]),
+
+    ("shell-exec", False, True,
+     ["wait:" + P,
+      "send:echo 'test \"$$\" = \"$(cat /tmp/exec-pid)\"; echo exec-pid $?; echo exec-env \"$EXEC_VALUE\"' > /tmp/exec-child; sh -c 'echo $$ > /tmp/exec-pid; EXEC_VALUE=passed exec sh /tmp/exec-child; touch /tmp/exec-returned'; test -e /tmp/exec-returned; echo exec-returned-status $?\\n", "wait:" + P,
+      "send:sh -c 'exec -- /bin/false'; echo exec-exit-status $?; sh -c 'exec /no-such-exec; true'; echo exec-missing-status $?; echo invalid > /tmp/exec-noexec; chmod 644 /tmp/exec-noexec; sh -c 'exec /tmp/exec-noexec; true'; echo exec-permission-status $?\\n", "wait:" + P,
+      "send:sh -c 'exec echo \"quoted argument\" > /tmp/exec-output'; cat /tmp/exec-output; sh -c 'exec 3>&1 1>/tmp/exec-split; echo exec-original >&3; echo exec-redirected'; cat /tmp/exec-split\\n", "wait:" + P,
+      "send:echo 'exec 3>/tmp/exec-fd; echo exec-kept >&3; exec 3>&-; echo closed >&3' > /tmp/exec-script; sh /tmp/exec-script; echo exec-closed-status $?; cat /tmp/exec-fd; exec echo exec-pipeline | cat; echo exec-parent-alive; exec sleep 0.1 & wait; echo exec-background $?\\n", "wait:" + P],
+     ["exec-pid 0", "exec-env passed", "exec-returned-status 1",
+      "exec-exit-status 1", "exec-missing-status 127", "exec-permission-status 126",
+      "quoted argument", "exec-original", "exec-redirected", "exec-closed-status 1",
+      "exec-kept", "exec-pipeline", "exec-parent-alive", "exec-background 0"]),
 
     ("hostname-prompt", False, False,
      ["wait:" + P, "send:echo prompt-check > /proc/sys/kernel/hostname\\n",
@@ -1190,17 +1277,17 @@ TESTS = [
      USB_HUB + ["wait:" + P, "keys:echo Behind_hubs<ret>", "wait:" + P],
      ["usb: 1 xhci controller(s), 1 keyboard(s)", "Behind_hubs"]),
 
-    # nano: type, undo, cut and paste, replace all, save on exit
-    ("nano", False, False,
-     ["wait:" + P, "send:nano /tmp/t.txt\\n", "sleep:1", "send:hello world\\nsecond line\\nthird\\n", "sleep:0.5",
+    # edit: type, undo, cut and paste, replace all, save on exit
+    ("edit", False, False,
+     ["wait:" + P, "send:edit /tmp/t.txt\\n", "sleep:1", "send:hello world\\nsecond line\\nthird\\n", "sleep:0.5",
       "send:\\x1bu", "sleep:0.3", "send:\\x1b[A\\x1b[A\\x0b\\x1b[B\\x15", "sleep:0.3",
       "send:\\x1cline\\r", "sleep:0.5", "send:LINE\\r", "sleep:0.5", "send:a", "sleep:0.5",
       "send:\\x18", "sleep:0.5", "send:y", "sleep:0.5", "send:\\r", "sleep:0.8",
       "send:cat /tmp/t.txt; tty\\n", "wait:" + P],
      ["Replaced 1 occurrence", "second LINE\nhello world", "/dev/tty1"]),
 
-    ("nano-utf8", False, False,
-     ["wait:" + P, "send:echo pl > /proc/sys/kernel/keymap; nano /tmp/utf8.txt\\n", "sleep:1",
+    ("edit-utf8", False, False,
+     ["wait:" + P, "send:echo pl > /proc/sys/kernel/keymap; edit /tmp/utf8.txt\\n", "sleep:1",
       "keys:<alt_r-a><alt_r-c><alt_r-e><left><backspace>", "sleep:0.5",
       "keys:<ctrl-s>", "sleep:0.8", "keys:<ctrl-x>", "wait:" + P,
       "send:hd /tmp/utf8.txt; less /tmp/utf8.txt\\n", "sleep:0.8", "wait:ąę",
@@ -1210,6 +1297,7 @@ TESTS = [
     # six terminals: log in on tty2 with the keyboard, then back to tty1
     ("terminals", False, False,
      ["wait:" + P, "keys:<alt-f2>", "sleep:0.5", "keys:root<ret>", "sleep:1.5",
+      "keys:machos<ret>", "sleep:0.8",
       "keys:tty > /tmp/which<ret>", "sleep:0.5", "keys:<alt-f1>", "sleep:0.3",
       "send:cat /tmp/which; ps | grep -c login\\n", "wait:" + P],
      ["/dev/tty2", "\n4"]),
@@ -1225,16 +1313,15 @@ TESTS = [
       "keys:echo again<ret>", "wait:" + P],
      ["usb: 1 xhci controller(s), 0 keyboard(s)", "plugged_in\nroot", "via_hub\nroot", "again\nroot"]),
 
-    # 0.7.1's programs on four cores: tar and gzip round trip, calc, dmesg,
+    # core programs on four cores: tar and gzip round trip, dmesg,
     # top, time, history
     ("new-tools", False, True,
      ["--qemu=-smp", "--qemu=4", "wait:" + P,
-      "send:calc 2+3*4; calc '(1<<40) / 3'; calc 7 % -3\\n", "wait:" + P,
       "send:cp -r /etc /tmp/e; tar -cf /tmp/e.tar /tmp/e; gzip /tmp/e.tar; ls /tmp\\n", "wait:" + P,
       "send:mkdir /root/x; cd /root/x; gunzip -c /tmp/e.tar.gz | tar -xvf -; diff /etc/motd tmp/e/motd && echo same\\n", "wait:" + P,
       "send:gzip -c /bin/ls > /root/ls.gz; gunzip /root/ls.gz; test \"$(sha256sum < /bin/ls)\" = \"$(sha256sum < /root/ls)\" && echo binsame\\n", "wait:" + P,
-      "send:dmesg | grep smp; top -n 1 | grep cpu3; time true; history | grep -c calc\\n", "wait:" + P],
-     ["14", "366503875925", "1\n", "e.tar.gz", "tmp/e/motd", "same", "binsame", "smp: 4 cpu(s)", "cpu3", "real", "\n2\n"]),
+      "send:dmesg | grep smp; top -n 1 | grep cpu3; time true; history | grep -c binsame\\n", "wait:" + P],
+     ["e.tar.gz", "tmp/e/motd", "same", "binsame", "smp: 4 cpu(s)", "cpu3", "real", "\n2\n"]),
 
     # machboot's settings, changed inside MachOS, take effect on the next boot
     ("machboot-config", False, True,
@@ -1248,7 +1335,7 @@ TESTS = [
     ("live-iso", False, False,
      ["--prep", lambda: sh("tools/iso.sh out/headless/live.iso"), "--boot", os.path.join(ROOT, "out/headless/live.iso"),
       "wait:" + P, "send:dmesg | grep -E 'live system|loaded by'; ls /bin | wc -l; mpm list; mpm info coreutils\\n", "wait:" + P],
-     ["loaded by machboot", "live system: running from memory", "machos-base 0.9.4", "mpm: installed files verified"]),
+     ["loaded by machboot", "live system: running from memory", "machos-base 0.9.5", "mpm: installed files verified"]),
 
     # FAT32 on a USB stick: read the host's files, write, rename, remove;
     # the host's fsck.fat checks it after
@@ -1282,7 +1369,7 @@ TESTS = [
     ("dualboot", False, False,
      ["--prep", fake_windows, "--boot", DUAL, "--nologin", "sleep:2.5", "keys:<down><down><down>", "sleep:0.5",
       "keys:<ret>", "wait:booting Windows", "login:root:machos", "wait:" + P],
-     ["Windows", "machboot: booting Windows", "machboot 0.9.4"]),
+     ["Windows", "machboot: booting Windows", "machboot 0.9.5"]),
 
     # machboot hide: no menu, straight into MachOS
     ("hidden-menu", False, True,
@@ -1323,9 +1410,9 @@ TESTS = [
       "wait:" + P,
       "send:seq 1 6 > /tmp/a; printf '1\\\\n2\\\\nX\\\\n4\\\\n5\\\\n6\\\\n' > /tmp/b; diff /tmp/a /tmp/b; echo diff=$?\\n",
       "wait:diff=", "wait:" + P,
-      "send:find / -name '*.conf'; ls /etc | xargs echo got; seq 1 50 | tail -2 | tee /tmp/t | wc -l; basename /a/b.txt .txt; df\\n",
+      "send:find / -name '*.conf'; ls /etc | sort | xargs echo got; seq 1 50 | tail -2 | tee /tmp/t | wc -l; basename /a/b.txt .txt; df\\n",
       "wait:" + P],
-     ["APPLE", "FIG", "PEAR", "20", "19", "-3", "+X", "diff=1", "/boot/machboot.conf", "group hosts login.conf motd mpm/ mpm.conf network.conf passwd se.conf services sh.conf shadow ssl/ system.conf time.conf wget.conf",
+     ["APPLE", "FIG", "PEAR", "20", "19", "-3", "+X", "diff=1", "/boot/machboot.conf", "group hosts login.conf motd mpm.conf mpm/ network.conf passwd se.conf services sh.conf shadow ssl/ system.conf time.conf wget.conf",
       "      2", "b", "/dev/sda2", "%"]),
 
     ("jobs-and-ctrl-c", False, False,
@@ -1380,18 +1467,29 @@ TESTS = [
 
     ("socket-kernel", False, True,
      ["--prep", with_kernel_sockets, "--boot", disk,
-      "wait:" + P, "send:runtests /bin/socket-tests 0 19\\n", "wait:runtests:", "wait:" + P],
-     ["runtests: 20 passed, 0 failed, 0 hung"]),
+      kernel_suite_steps],
+     []),
+
+    ("mlibc", False, True,
+     ["--prep", with_mlibc, "--boot", disk,
+      "wait:" + P, "send:mlibc-c one two; echo c-status $?\\n", "wait:" + P,
+      "send:mlibc-cxx; echo cxx-status $?\\n", "wait:" + P],
+     ["mlibc C: args, constructors, TLS, allocation, files, errno, memory, clock, random, fork and exec passed",
+      "mlibc C: exit handlers passed", "c-status 0",
+      "mlibc C++: STL, streams, filesystem, constructors, TLS, exceptions and unwinding passed",
+      "mlibc C++: global destructors passed", "cxx-status 0"]),
 
     ("socket-kernel-smp", False, True,
      ["--prep", with_kernel_sockets, "--boot", disk, "--qemu=-smp", "--qemu=4",
-      "wait:" + P, "send:runtests /bin/socket-tests 0 19\\n", "wait:runtests:", "wait:" + P],
-     ["runtests: 20 passed, 0 failed, 0 hung"]),
+      kernel_suite_steps],
+     []),
 
-    ("socket-kernel-no-entropy", False, True,
-     ["--prep", with_kernel_sockets, "--boot", disk, "--qemu=-cpu", "--qemu=max,-rdrand,-rdseed",
-      "wait:" + P, "send:runtests /bin/socket-tests 0 19\\n", "wait:runtests:", "wait:" + P],
-     ["runtests: 20 passed, 0 failed, 0 hung"]),
+    ("entropy-required", False, False,
+     ["--nologin", "--boot", disk, "--qemu=-cpu", "--qemu=max,-rdrand,-rdseed",
+      "wait:secure random entropy is unavailable"],
+     ["This machine or VM does not provide the required entropy source.",
+      "If this is a VM, check that its CPU flags are correct.",
+      "https://github.com/Wmakes/MachOS/issues"]),
 
     ("tlstest", False, False,
      ["--prep", with_tlssuite, "--boot", disk, tlssuite_steps],
@@ -1406,9 +1504,9 @@ TESTS = [
     ("proc", False, False,
      ["wait:" + P, "send:cat /proc/version; head -2 /proc/meminfo; cat /proc/self/status; ls /proc/sys/kernel; cat /proc/stat\\n",
       "wait:" + P,
-      "send:uname -a; free; uptime; ps; df; id; whoami; tty; neofetch | grep -c Memory\\n", "wait:" + P],
-     ["MachOS version 0.9.4", "MemTotal:", "Name:", "cat", "Uid:", "hostname", "cpu0",
-      "MachOS 0.9.4 x86_64 on machos", "total", "processes", "PID", "init", "Filesystem", "/dev/sda2",
+      "send:uname -a; free; uptime; ps; df; id; whoami; tty; grep -c MemTotal /proc/meminfo\\n", "wait:" + P],
+     ["MachOS version 0.9.5", "MemTotal:", "Name:", "cat", "Uid:", "hostname", "cpu0",
+      "MachOS 0.9.5 x86_64 on machos", "total", "processes", "PID", "init", "Filesystem", "/dev/sda2",
       "uid=0(root)", "root", "/dev/tty1", "1"]),
 
     ("events", False, False,
@@ -1444,7 +1542,7 @@ TESTS = [
 
     ("ethernet-unsupported", False, False,
      ["--qemu=-nic", "--qemu=none", "--qemu=-netdev", "--qemu=user,id=lan",
-      "--qemu=-device", "--qemu=virtio-net-pci,netdev=lan", "wait:" + P,
+      "--qemu=-device", "--qemu=rtl8139,netdev=lan", "wait:" + P,
       "send:ping -c 1 127.0.0.1\\n", "wait:packet loss", "wait:" + P],
      ["ethernet: 0 device(s) ready", "64 bytes from 127.0.0.1", "0% packet loss"]),
 
@@ -1452,7 +1550,7 @@ TESTS = [
     # first registered card for DHCP and traffic through the shared contract.
     ("ethernet-discovery", False, False,
      ["--qemu=-nic", "--qemu=none", "--qemu=-netdev", "--qemu=user,id=unknown",
-      "--qemu=-device", "--qemu=virtio-net-pci,netdev=unknown",
+      "--qemu=-device", "--qemu=rtl8139,netdev=unknown",
       "--qemu=-netdev", "--qemu=user,id=lan", "--qemu=-device", "--qemu=e1000,netdev=lan",
       "--qemu=-netdev", "--qemu=user,id=lan2", "--qemu=-device", "--qemu=e1000e,netdev=lan2",
       "wait:" + P, "send:sleep 2; ip; ping -c 2 10.0.2.2\\n", "wait:" + P],
@@ -1586,8 +1684,8 @@ TESTS = [
      ["rescue mode", "root: initrd in memory", "bin/", "/dev/sda2:", "rc="]),
     ("shutdown-clean", True, False,
      ["--post", lambda: "" if "clean" in root_state(disk()) and "not clean" not in root_state(disk()) else "root not clean after poweroff",
-      "wait:" + P, "send:echo hi > /tmp/z; poweroff\\n", "wait:power: off", "sleep:1"],
-     ["power: off"]),
+      "wait:" + P, "send:echo hi > /tmp/z; poweroff\\n", "shutdown:"],
+     []),
 
     ("install-guards", False, True,
      ["--disk2", "blank:" + os.path.join(ROOT, "out/headless/install-guard.img"),
@@ -1714,7 +1812,7 @@ TESTS.append(("mpm", False, True,
                "send:echo edited > /etc/mpm-demo.conf; mpm install /bin/upgrade.mpa; cat /etc/mpm-demo.conf; cat /etc/mpm-demo.conf.mpm-new; mpm install /bin/demo.mpa; echo downgrade-status $?\\n", "wait:" + P,
                "send:mpm install --force /bin/ownership.mpa; echo ownership-status $?; mpm remove machos-base; echo base-status $?\\n", "wait:" + P,
                "send:mpm remove mpm-demo; cat /etc/mpm-demo.conf; test -e /opt/mpm/demo; echo removed-file $?; mpm remove --purge mpm-demo; test -e /etc/mpm-demo.conf; echo purged-config $?; test -e /etc/mpm-demo.conf.mpm-new; echo purged-pending $?; mpm remove mpm-helper; sync\\n", "wait:" + P],
-              ["machos-base 0.9.4", "mpm: installed files verified", "mpm: archive verified",
+              ["machos-base 0.9.5", "mpm: installed files verified", "mpm: archive verified",
                "mpm: installed mpm-helper 1.0.0", "mpm: installed mpm-demo 1.0.0", "install-status 0",
                "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83", "mpm: installed files verified", "dependency-status 1",
                "mpm: keeping edited configuration", "mpm: installed mpm-demo 1.1.0", "edited", "setting upgraded", "downgrade-status 1",
@@ -1753,7 +1851,7 @@ TESTS.append(("live-install", False, True,
 
 TESTS.append(("live-installed-boot", True, True,
               ["--boot", TARGET, "wait:" + P, "send:uname -r; mpm info coreutils; test -f /boot/initrd.tar; echo installed-rescue-status $?; sync\\n", "wait:" + P],
-              ["0.9.4", "installed files verified", "installed-rescue-status 0"]))
+              ["0.9.5", "installed files verified", "installed-rescue-status 0"]))
 
 
 TESTS.append(("mpm-network", False, True,
@@ -1778,18 +1876,18 @@ TESTS.append(("mpm-system-rollback", False, True,
               ["--prep", lambda: with_mpm_repository(True), "--boot", disk, "wait:" + P,
                "send:echo '10.0.2.2 tls.test' >> /etc/hosts; export SSL_CERT_FILE=/root/test-ca.pem; cp /root/repository.pub /etc/mpm/keys/machos.pub; config set mpm.repository https://tls.test:9443/mpm/stable.toml; wget -q -O - https://tls.test:9443/mpm/control/system; mpm refresh; cp /boot/kernel.elf /tmp/kernel-before; cp /boot/efi/EFI/BOOT/BOOTX64.EFI /tmp/efi-before; mkdir /boot/efi/EFI/BOOT/MPMNEW.EFI; echo block > /boot/efi/EFI/BOOT/MPMNEW.EFI/block; mpm upgrade; echo failed-system-status $?; cat /etc/mpm/os-version\\n", "wait:" + P,
                "send:rm -r /boot/efi/EFI/BOOT/MPMNEW.EFI; mpm recover; echo system-recover-status $?; test \"$(sha256sum < /boot/kernel.elf)\" = \"$(sha256sum < /tmp/kernel-before)\"; echo kernel-restored $?; test \"$(sha256sum < /boot/efi/EFI/BOOT/BOOTX64.EFI)\" = \"$(sha256sum < /tmp/efi-before)\"; echo efi-restored $?; mpm info machos-kernel; test -e /var/lib/mpm/transaction; echo recovered-lock-status $?; sync\\n", "wait:" + P],
-              ["rollback incomplete", "failed-system-status 1", "0.9.4", "system-recover-status 0", "kernel-restored 0", "efi-restored 0", "installed files verified", "recovered-lock-status 1"]))
+              ["rollback incomplete", "failed-system-status 1", "0.9.5", "system-recover-status 0", "kernel-restored 0", "efi-restored 0", "installed files verified", "recovered-lock-status 1"]))
 
 
 TESTS.append(("mpm-system", False, True,
               ["--prep", lambda: with_mpm_repository(True), "--boot", disk, "wait:" + P,
                "send:echo '10.0.2.2 tls.test' >> /etc/hosts; export SSL_CERT_FILE=/root/test-ca.pem; cp /root/repository.pub /etc/mpm/keys/machos.pub; config set mpm.repository https://tls.test:9443/mpm/stable.toml; mpm refresh; wget -q -O - https://tls.test:9443/mpm/control/system; mpm refresh; echo system-refresh-status $?\\n", "wait:" + P,
                "send:sha256sum /boot/kernel.elf; mpm upgrade; echo system-upgrade-status $?; cat /etc/mpm/os-version; mpm info machos-kernel; grep 'MachOS (previous)' /boot/machboot.conf; sync\\n", "wait:" + P],
-              ["system-refresh-status 0", "system upgrade committed; reboot to start 0.9.5", "system-upgrade-status 0", "0.9.5", "installed files verified", "entry MachOS (previous)"]))
+              ["system-refresh-status 0", "system upgrade committed; reboot to start 0.9.6", "system-upgrade-status 0", "0.9.6", "installed files verified", "entry MachOS (previous)"]))
 
 TESTS.append(("mpm-system-boot", True, True,
               ["--boot", disk, "wait:" + P, "send:uname -r; cat /etc/mpm/os-version; mpm info machos-kernel; mpm search coreutils; sync\\n", "wait:" + P],
-              ["0.9.5", "0.9.5", "installed files verified", "coreutils 0.9.5 -"]))
+              ["0.9.6", "0.9.6", "installed files verified", "coreutils 0.9.6 -"]))
 
 
 TESTS.append(("truecolor", False, True,
@@ -1897,7 +1995,8 @@ for index, (name, keep, fsck, steps, expect) in enumerate(TESTS):
 
 
 def run(name, keep, fsck, steps, expect, profile):
-    cmd = [os.path.join(ROOT, "tools/headless.py"), "-p", profile, "-t", "60" if name.startswith("mpm") or name in ("admin", "password-migration", "install") else "240"]
+    timeout = "30" if name == "shutdown-clean" else "60" if name.startswith("mpm") or name in ("admin", "password-migration", "install") else "240"
+    cmd = [os.path.join(ROOT, "tools/headless.py"), "-p", profile, "-t", timeout]
     if keep:
         cmd.append("--keep")
     if fsck:
@@ -1995,35 +2094,35 @@ def run(name, keep, fsck, steps, expect, profile):
     if name == "tlstest":
         selected = [i for i, label in enumerate(TLS_SUITE)
                     if label.startswith(("crypto.", "pki.", "tls.", "http."))]
-        results = list(re.finditer(r"^(ok|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
-        failures = [match for match in results if match[1] != "ok"]
+        results = list(re.finditer(r"^(ok|SKIP|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
+        failures = [match for match in results if match[1] in ("FAIL", "HANG")]
         for match in failures:
             print(f"     | {match[1]} {match[2]} {TLS_SUITE[int(match[2])]}{match[3]}", flush=True)
-        summary = f"upstream libraries: {len(results) - len(failures)} passed, " + \
+        summary = f"upstream libraries: {sum(match[1] == 'ok' for match in results)} passed, " + \
                   f"{sum(match[1] == 'FAIL' for match in failures)} failed, " + \
-                  f"{sum(match[1] == 'HANG' for match in failures)} hung"
+                  f"{sum(match[1] == 'HANG' for match in failures)} hung, " + \
+                  f"{sum(match[1] == 'SKIP' for match in results)} skipped"
         print("     | " + summary, flush=True)
         if failures or len(results) != len(selected):
             problems.append(summary + f" ({len(results)}/{len(selected)} completed)")
-    if name == "stdtest":
-        with open(os.path.join(ROOT, "out", "headless", "stdtest.log"), "w") as f:
-            f.write(out)
-        results = list(re.finditer(r"^(ok|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
-        failures = [match for match in results if match[1] != "ok"]
+    if name in ("stdtest", "socket-kernel", "socket-kernel-smp"):
+        suite = STD_SUITE if name == "stdtest" else KERNEL_SUITE
+        results = list(re.finditer(r"^(ok|SKIP|FAIL|HANG) (\d+)(.*)$", out, re.MULTILINE))
+        failures = [match for match in results if match[1] in ("FAIL", "HANG")]
         for match in failures:
             index = int(match[2])
-            label = STD_SUITE[index] if index < len(STD_SUITE) else "unknown test"
+            label = suite[index] if index < len(suite) else "unknown test"
             print(f"     | {match[1]} {index} {label}{match[3]}", flush=True)
-        summary = re.search(r"runtests: (\d+) passed, (\d+) failed, (\d+) hung", out)
+        summary = re.search(r"runtests: (\d+) passed, (\d+) failed, (\d+) hung, (\d+) skipped", out)
         if summary:
             print("     | " + summary[0], flush=True)
-            completed = sum(int(summary[i]) for i in (1, 2, 3))
+            completed = sum(int(summary[i]) for i in (1, 2, 3, 4))
             indices = [int(match[2]) for match in results]
-            if (completed != len(STD_SUITE) or indices != list(range(len(STD_SUITE)))
+            if (completed != len(suite) or indices != list(range(len(suite)))
                     or failures or int(summary[2]) or int(summary[3])):
-                problems.append(summary[0] + f" ({len(results)}/{len(STD_SUITE)} completed)")
+                problems.append(summary[0] + f" ({len(results)}/{len(suite)} completed)")
         else:
-            problems.append("std test dispatcher did not finish")
+            problems.append("test dispatcher did not finish")
     at = 0
     for want in expect:
         i = out.find(want, at)

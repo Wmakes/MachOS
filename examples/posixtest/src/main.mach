@@ -352,8 +352,6 @@ var kids: [300]u64;
 
 fun limits() {
     var inf: abi.Info;
-    sys.info(?inf);
-    val free_before: u64 = inf.mem_free;
 
     # fork until the process table is full: an error, not a crash
     var n: u64 = 0;
@@ -407,6 +405,9 @@ fun limits() {
     }
 
     # a child that eats all memory is stopped; the memory comes back
+    # Measure after the process-table stress has grown the kernel heap.
+    sys.info(?inf);
+    val free_before: u64 = inf.mem_free;
     val hog: u64 = sys.fork();
     if (hog == 0) {
         val size: u64 = 64 * 1024 * 1024 * 1024;

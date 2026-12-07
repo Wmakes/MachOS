@@ -1,39 +1,32 @@
-# machboot: the MachOS boot loader, a UEFI application. mach builds it for a
-# win64 target (the UEFI calling convention); tools/machboot.sh links the
-# object with lld-link as an EFI application (subsystem 10, relocatable)
+# machboot: the MachOS boot loader, built directly as a UEFI application.
 [project]
 id = "machboot"
-version = "0.9.4"
-mach = "^6.10"
-src = "src"
-out = "out/{target.name}/{profile.name}"
+version = "0.9.5"
+mach = "^7"
+src  = "src"
+work = "out/{target.name}/{profile.name}"
 
 [profile.debug]
 default = true
-opt = 0
+optimize = false
 debug = true
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [profile.release]
-opt = 2
+optimize = true
 debug = false
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [target.uefi]
-isa  = "x86_64"
-os   = "windows"
+arch = "x86_64"
+sys  = "uefi"
 abi  = "win64"
 of   = "coff"
-base = 0x100000
 
 [artifact.machboot]
 kind = "bin"
 entry = "main.mach"
-out = "machboot.exe"
+out = "{project.work}/BOOTX64.EFI"
 targets = ["uefi"]
 link = []
 need = []

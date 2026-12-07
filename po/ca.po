@@ -668,7 +668,7 @@ msgstr "Voleu desar el búfer modificat?  "
 msgid "  Help"
 msgstr "  Ajuda"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

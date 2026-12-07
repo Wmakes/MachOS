@@ -4,7 +4,7 @@ use settings: sdk.settings;
 #   $? (last status), $0-$9 and $# (script arguments), $$ (the shell's pid),
 #   $NAME and ${NAME} (variables), ~ (home), $(command) (its output)
 #   NAME=value  set a variable; NAME=value cmd  run cmd with it in its environment
-#   builtins: cd pwd exit jobs fg bg wait export unset set history time
+#   builtins: cd pwd exit exec jobs fg bg wait export unset set history time
 #   job control: ^Z stops the foreground job; fg / bg [N] continue it
 #   a | b | c        pipelines
 #   < f  > f  >> f   redirections, also N< f  N> f  N>> f  N>&M  N>&-  (fds 0-9)
@@ -59,6 +59,7 @@ var wlen: u64 = 0;
 var overflow: u8 = 0;
 
 var status: u64 = 0;
+var shell_fds: [10]u8; # public descriptors retained by a redirection-only exec
 # jobs: pipelines started in the background or stopped with ^Z
 rec Job {
     used:    u8;
@@ -520,6 +521,37 @@ fun cwd(buf: *u8, cap: u64) u64 {
 
 # run a builtin if `name` is one; returns 0 if it is not
 fun builtin(name: *u8, argc: u64, args: **u8, out: u64) u8 {
+    if (io.streq(name, "exec\0") != 0) {
+        var first: u64 = 1;
+        if (argc > 1 && io.streq(args[1], "--\0") != 0) { first = 2; }
+        if (first == argc) { status = 0; ret 1; }
+        var full: [256]u8;
+        val fl: u64 = resolve(args[first], ?full[0]);
+        status = 127;
+        if (fl == 0) {
+            io.err(args[first]);
+            io.emsg(": command not found\n\0");
+        } or {
+            var packed: [2048]u8;
+            var used: u64 = 0;
+            var i: u64 = first;
+            for (i < argc) {
+                val n: u64 = io.len(args[i]) + 1;
+                if (used + n > 2048) { status = 126; brk; }
+                io.copy(?packed[used], args[i], n);
+                used = used + n;
+                i = i + 1;
+            }
+            if (i == argc) {
+                val r: u64 = sys.execve(?full[0], fl, ?packed[0], used);
+                io.fail("exec\0", args[first], r);
+            }
+            status = 126;
+        }
+        # A failed exec ends a script; an interactive shell remains usable.
+        if (interactive == 0) { quit = 1; }
+        ret 1;
+    }
     if (io.streq(name, "cd\0") != 0) {
         var dir: *u8 = env.get("HOME\0");
         if (dir == nil) { dir = "/\0"; }
@@ -843,6 +875,7 @@ fun wait_job(j: *Job) {
 
 fun is_builtin(name: *u8) u8 {
     if (io.streq(name, "cd\0") != 0 || io.streq(name, "pwd\0") != 0 ||
+        io.streq(name, "exec\0") != 0 ||
         io.streq(name, "exit\0") != 0 || io.streq(name, "jobs\0") != 0 || io.streq(name, "wait\0") != 0 ||
         io.streq(name, "history\0") != 0 || io.streq(name, "time\0") != 0 ||
         io.streq(name, "fg\0") != 0 || io.streq(name, "bg\0") != 0 ||
@@ -877,6 +910,40 @@ fun opened_close() {
         i = i + 1;
     }
     nopened = 0;
+}
+
+# Snapshot sources above the public fd range before remapping: 3>&1 1>file
+# must keep fd 3 pointing at the original stdout. Temporary opens then close
+# before their numbers can be reused as public descriptors.
+fun exec_redirect(fds: *u64) u8 {
+    var saved: [10]u64;
+    var i: u64 = 0;
+    for (i < 10) { saved[i] = NONE; i = i + 1; }
+    i = 0;
+    for (i < 10) {
+        if (fds[i] != abi.FD_NONE) {
+            saved[i] = sys.fcntl(fds[i], abi.F_DUPFD, 10);
+            if (abi.is_err(saved[i]) != 0) {
+                io.fail("exec\0", "redirect\0", saved[i]);
+                var j: u64 = 0;
+                for (j < i) { close_if(saved[j], NONE); j = j + 1; }
+                status = 1;
+                ret 0;
+            }
+        }
+        i = i + 1;
+    }
+    opened_close();
+    i = 0;
+    for (i < 10) {
+        shell_fds[i] = (saved[i] != NONE)::u8;
+        if (saved[i] == NONE) { sys.close(i); }
+        or { sys.dup2(saved[i], i); }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 10) { close_if(saved[i], NONE); i = i + 1; }
+    ret 1;
 }
 
 # the handle a redirection opens, or NONE after saying why
@@ -917,16 +984,14 @@ fun run_pipeline(a: u64, b: u64, background: u8) {
     var prev_read: u64 = NONE;
     var c: u64 = 0;
     for (c < k) {
-        # the command's fds 0-9, as shell fds: start from the shell's own 0-2
+        # Start from public shell descriptors, including persistent exec redirections.
         var fds: [10]u64;
         var f: u64 = 0;
         for (f < 10) {
             fds[f] = abi.FD_NONE;
+            if (shell_fds[f] != 0) { fds[f] = f; }
             f = f + 1;
         }
-        fds[0] = abi.STDIN;
-        fds[1] = abi.STDOUT;
-        fds[2] = abi.STDERR;
         nopened = 0;
         if (prev_read != NONE) {
             fds[0] = prev_read;
@@ -1046,6 +1111,16 @@ fun run_pipeline(a: u64, b: u64, background: u8) {
         }
 
         if (bad == 0 && k == 1 && background == 0 && is_builtin(args[0]) != 0) {
+            if (io.streq(args[0], "exec\0") != 0) {
+                if (exec_redirect(?fds[0]) == 0) { opened_close(); ret; }
+                var q: u64 = 0;
+                for (q < nassign) {
+                    val w: *u8 = ?abuf[assign_at[q]];
+                    val eq: u64 = assign_eq[q];
+                    env.setn(w, eq, ?w[eq + 1], io.len(w) - eq - 1);
+                    q = q + 1;
+                }
+            }
             var out: u64 = fds[1];
             if (out == abi.FD_NONE) { out = abi.STDOUT; }
             builtin(args[0], argc, ?args[0], out);
@@ -1058,11 +1133,25 @@ fun run_pipeline(a: u64, b: u64, background: u8) {
         if (bad == 0 && is_builtin(args[0]) != 0) {
             val pid: u64 = sys.fork();
             if (pid == 0) {
-                f = 0;
-                for (f < 10) {
-                    if (fds[f] == abi.FD_NONE) { sys.close(f); }
-                    or (fds[f] != f) { sys.dup2(fds[f], f); }
-                    f = f + 1;
+                if (io.streq(args[0], "exec\0") != 0) {
+                    if (interactive != 0) { sys.setpgid(0, group); }
+                    interactive = 0;
+                    close_if(next_read, NONE);
+                    if (exec_redirect(?fds[0]) == 0) { sys.exit(status); }
+                    var q: u64 = 0;
+                    for (q < nassign) {
+                        val w: *u8 = ?abuf[assign_at[q]];
+                        val eq: u64 = assign_eq[q];
+                        env.setn(w, eq, ?w[eq + 1], io.len(w) - eq - 1);
+                        q = q + 1;
+                    }
+                } or {
+                    f = 0;
+                    for (f < 10) {
+                        if (fds[f] == abi.FD_NONE) { sys.close(f); }
+                        or (fds[f] != f) { sys.dup2(fds[f], f); }
+                        f = f + 1;
+                    }
                 }
                 builtin(args[0], argc, ?args[0], abi.STDOUT);
                 sys.exit(status);
@@ -1073,6 +1162,10 @@ fun run_pipeline(a: u64, b: u64, background: u8) {
             } or {
                 pids[spawned] = pid;
                 spawned = spawned + 1;
+                if (io.streq(args[0], "exec\0") != 0 && interactive != 0) {
+                    if (group == 0) { group = pid; }
+                    sys.setpgid(pid, group);
+                }
             }
             opened_close();
             prev_read = next_read;
@@ -1331,6 +1424,12 @@ fun motd() {
 
 #[symbol("umain")]
 fun main(argc: u64, argv: **u8) u64 {
+    var fd: u64 = 0;
+    for (fd < 10) {
+        val flags: u64 = sys.fcntl(fd, abi.F_GETFD, 0);
+        shell_fds[fd] = (abi.is_err(flags) == 0 && (flags & abi.FD_CLOEXEC) == 0)::u8;
+        fd = fd + 1;
+    }
     # Keep LANG available even when the shell was started by an older login
     # binary or directly in rescue mode.
     if (env.get("LANG\0") == nil) {
@@ -1339,6 +1438,14 @@ fun main(argc: u64, argv: **u8) u64 {
     }
     var src: u64 = abi.STDIN;
     if (argc > 2 && io.streq(argv[1], "-c\0") != 0) {
+        # Arguments after the command supply $0, $1, ... just as a script does.
+        if (argc > 3) {
+            params = ?argv[3];
+            nparams = argc - 3;
+        } or {
+            params = argv;
+            nparams = 1;
+        }
         run_string(argv[2], io.len(argv[2]));
         ret status;
     }
@@ -1350,6 +1457,12 @@ fun main(argc: u64, argv: **u8) u64 {
             io.fail("sh\0", argv[1], src);
             ret 127;
         }
+        # Keep the script reader outside the user-visible redirection range.
+        val private: u64 = sys.fcntl(src, abi.F_DUPFD, 10);
+        sys.close(src);
+        if (abi.is_err(private) != 0) { io.fail("sh\0", argv[1], private); ret 1; }
+        src = private;
+        sys.fcntl(src, abi.F_SETFD, abi.FD_CLOEXEC);
     } or {
         interactive = 1;
         # a login shell ("-sh", from login or init) greets with /etc/motd

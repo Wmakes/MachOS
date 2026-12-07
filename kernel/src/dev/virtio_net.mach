@@ -192,7 +192,7 @@ fun wr64(addr: u64, value: u64) {
 }
 
 fun barrier() {
-    asm x86_64 { mfence }
+    asm x86-64 { mfence }
 }
 
 fun advance(index: u16) u16 {

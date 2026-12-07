@@ -1,0 +1,26 @@
+# Immutable upstream inputs for the native MachOS C library.
+[mlibc]
+url = "https://github.com/managarm/mlibc.git"
+revision = "7c2a178142625cc9852e59a1a090468c61a62d3b" # v7.0.0
+
+[frigg]
+url = "https://github.com/managarm/frigg.git"
+revision = "b0dbea66bc19f7c5546f0039a3be842feb02678c"
+
+[libsmarter]
+url = "https://github.com/managarm/libsmarter.git"
+revision = "f7d061bc37d485418344452c7ceb28d5df3ba85d"
+
+[freestnd-c-hdrs]
+url = "https://github.com/osdev0/freestnd-c-hdrs.git"
+revision = "d33711241b46ecb8f2ad33927fcefdcb3ac0162e"
+
+[freestnd-cxx-hdrs]
+url = "https://github.com/osdev0/freestnd-cxx-hdrs.git"
+revision = "a6b351e0ab3e74e5789b01fa1447e4cd62373da7"
+
+# libc++, libc++abi and libunwind are built together, from one release.
+[llvm]
+url = "https://github.com/llvm/llvm-project.git"
+revision = "2078da43e25a4623cab2d0d60decddf709aaea28" # llvmorg-21.1.8
+sparse = ["runtimes", "libcxx", "libcxxabi", "libunwind", "libc/shared", "libc/src/__support", "libc/hdr", "libc/include", "cmake", "llvm/cmake"]

@@ -3,6 +3,7 @@
 use A: std.allocator;
 use std.allocator.page;
 use std.memory.buffers;
+use secret_memory: std.memory.secret;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -26,6 +27,9 @@ pub rec Harness {
 # the class shape the documentation recommends: 512 B, 4 KiB and one record,
 # each plain and secret, and a secret class that holds one cipher context
 pub fun make(harness: *Harness, global: usize, budget: usize) bool {
+    # MachOS has no page-locking syscall; explicitly accept resident,
+    # guarded and wiped storage without an OS locking guarantee.
+    secret_memory.accept_unlocked();
     var made: err[A.Error] = page.make(?harness.backing);
     if (sel made.err) { ret false; }
     val sizes: [3]usize = [3]usize{512, 4096, 17408};
@@ -43,17 +47,17 @@ pub fun make(harness: *Harness, global: usize, budget: usize) bool {
     config.lanes         = 2;
     config.global_budget = global;
     config.initial_slots = 8;
-    if (!buffers.make(?harness.pool, config, ?harness.backing)) { ret false; }
+    if (!buffers.init(?harness.pool, config, ?harness.backing)) { ret false; }
     harness.plain  = buffers.source(?harness.pool);
     harness.secret = buffers.secret_source(?harness.pool);
     var budgets: buffers.Budgets;
     budgets.lanes    = 2;
     budgets.bytes[0] = budget;
     budgets.bytes[1] = budget;
-    var opened: buffers.Reason = buffers.open_account(?harness.pool, ?harness.account,
+    var opened: buffers.Reason = buffers.account_init(?harness.pool, ?harness.account,
         1, budgets, 0);
     if (!(sel opened.none)) {
-        buffers.destroy(?harness.pool);
+        buffers.dnit(?harness.pool);
         ret false;
     }
     harness.made = true;
@@ -81,8 +85,8 @@ pub fun ready(harness: *Harness) bool {
 # false when the account still holds a chunk
 pub fun destroy(harness: *Harness) bool {
     if (!harness.made) { ret true; }
-    var closed: buffers.Reason = buffers.close_account(?harness.pool, ?harness.account);
+    var closed: buffers.Reason = buffers.account_dnit(?harness.pool, ?harness.account);
     if (!(sel closed.none)) { ret false; }
     harness.made = false;
-    ret buffers.destroy(?harness.pool);
+    ret buffers.dnit(?harness.pool);
 }

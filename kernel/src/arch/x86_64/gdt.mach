@@ -40,7 +40,7 @@ var df_stacks: [16][4096]u8; # double faults run on IST1, a known-good stack
 #[naked]
 #[symbol("gdt_load")]
 fun gdt_load(p: *Pointer) {
-    asm x86_64 {
+    asm x86-64 {
         .byte 0x0f, 0x01, 0x17 :: writes()
         mov ax, 0x10
         .byte 0x8e, 0xd8 :: writes()
@@ -59,7 +59,7 @@ fun gdt_load(p: *Pointer) {
 #[naked]
 #[symbol("tss_load")]
 fun tss_load() {
-    asm x86_64 {
+    asm x86-64 {
         mov ax, 0x28
         .byte 0x0f, 0x00, 0xd8 :: writes()
         ret

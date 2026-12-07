@@ -38,6 +38,7 @@ use mmap:   machos.kern.mmap;
 use smp:    machos.arch.x86_64.smp;
 use fs_lock: machos.kern.fs_lock;
 use work: machos.kern.work;
+use random: machos.kern.random;
 
 val ARGS_MAX: u64 = 65536;
 val ENV_MAX: u64 = 65536;
@@ -63,12 +64,12 @@ pub fun begin_work(kind: u64) u8 {
     work_credentials[c] = vfs.credentials();
     vfs.set_cred(0, 0);
     smp.unlock();
-    asm x86_64 { sti }
+    asm x86-64 { sti }
     ret 1;
 }
 
 pub fun end_work() {
-    asm x86_64 { cli }
+    asm x86-64 { cli }
     smp.lock();
     proc.entered();
     val c: u64 = smp.me();
@@ -1082,8 +1083,10 @@ fun sys_sbrk(n: u64) u64 {
     val p: *proc.Proc = cur();
     val old: u64 = p.brk;
     if (n == 0) { ret old; }
-    val limit: u64 = mmap.lowest(p) - mmap.GAP; # below the mappings
-    if (n > limit || old + n > limit) { ret e(abi.E_NOMEM); }
+    val low: u64 = mmap.lowest(p);
+    if (low < mmap.GAP) { ret e(abi.E_NOMEM); }
+    val limit: u64 = low - mmap.GAP; # below automatic and fixed mappings
+    if (old > limit || n > limit - old) { ret e(abi.E_NOMEM); }
     var va: u64 = (old + 4095) & ~4095::u64;
     val end: u64 = old + n;
     for (va < end) {
@@ -1301,31 +1304,13 @@ fun sys_clock(id: u64, out: u64) u64 {
     ret 0;
 }
 
-# GETRANDOM uses the CPU entropy source directly. timer/RTC/TSC values do
-# not have a measured entropy budget, so machines without RDSEED/RDRAND
-# fail explicitly instead of silently serving a predictable PRNG to TLS.
+# GETRANDOM uses the kernel HMAC-DRBG, seeded from firmware and/or CPU
+# entropy before boot can continue.
 fun sys_getrandom(buf: u64, n: u64) u64 {
     if (n > 0x100000) { ret e(abi.E_INVAL); }
     if (ok(buf, n, 1) == 0) { ret e(abi.E_FAULT); }
     if (n == 0) { ret 0; }
-    if (cpu.has_random_source() == 0) { ret e(abi.E_NOTSUP); }
-    var i: u64 = 0;
-    for (i < n) {
-        var good: u8 = 0;
-        var v: u64 = cpu.rdseed(?good);
-        if (good == 0) { v = cpu.rdrand(?good); }
-        if (good == 0) {
-            if (i > 0) { ret i; }
-            ret e(abi.E_AGAIN);
-        }
-        var k: u64 = 0;
-        for (k < 8 && i < n) {
-            @((buf + i)::*u8) = (v & 0xFF)::u8;
-            v = v >> 8;
-            k = k + 1;
-            i = i + 1;
-        }
-    }
+    if (random.fill(buf::*u8, n) == 0) { ret e(abi.E_AGAIN); }
     ret n;
 }
 
@@ -1646,12 +1631,16 @@ fun sys_thread_exit() u64 {
     ret 0;
 }
 
-fun sys_futex_wait(addr: u64, expected: u64, ms: u64) u64 {
-    if ((addr & 7) != 0 || ok(addr, 8, 0) == 0) { ret e(abi.E_FAULT); }
-    if (@(addr::*u64) != expected) { ret e(abi.E_AGAIN); }
+fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
+    if ((addr & (bytes - 1)) != 0 || ok(addr, bytes, 0) == 0) { ret e(abi.E_FAULT); }
+    if (bytes == 4) {
+        if (expected > 0xFFFFFFFF) { ret e(abi.E_INVAL); }
+        if ((@(addr::*u32))::u64 != expected) { ret e(abi.E_AGAIN); }
+    } or { if (@(addr::*u64) != expected) { ret e(abi.E_AGAIN); } }
     var t: u64 = 0;
     if (ms != 0) {
         # the next tick may be imminent; only whole subsequent ticks count.
+        if (ms > (0xFFFFFFFFFFFFFFFF - 999) / apic.HZ) { ret e(abi.E_INVAL); }
         t = (ms * apic.HZ + 999) / 1000 + 1;
     }
     if (proc.futex_wait(addr, t) != 0) { ret e(abi.E_TIMEDOUT); }
@@ -1997,9 +1986,12 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.GETPEERNAME) { ret sys_getpeername(a, b); }
     if (n == abi.THREAD_SPAWN) { ret sys_thread_spawn(a, b, c, d, f5); }
     if (n == abi.THREAD_EXIT) { ret sys_thread_exit(); }
-    if (n == abi.FUTEX_WAIT) { ret sys_futex_wait(a, b, c); }
-    if (n == abi.FUTEX_WAKE) {
-        if ((a & 7) != 0) { ret e(abi.E_FAULT); }
+    if (n == abi.FUTEX_WAIT) { ret sys_futex_wait(a, b, c, 8); }
+    if (n == abi.FUTEX_WAIT32) { ret sys_futex_wait(a, b, c, 4); }
+    if (n == abi.FUTEX_WAKE || n == abi.FUTEX_WAKE32) {
+        var bytes: u64 = 8;
+        if (n == abi.FUTEX_WAKE32) { bytes = 4; }
+        if ((a & (bytes - 1)) != 0) { ret e(abi.E_FAULT); }
         ret proc.futex_wake(cur(), a, b);
     }
     if (n == abi.SET_FSBASE) {

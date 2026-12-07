@@ -3,29 +3,26 @@
 [project]
 id = "posixtest"
 version = "0.1.0"
-mach = "^6.10"
-src = "src"
-out = "out/{target.name}/{profile.name}"
+mach = "^7"
+src  = "src"
+work = "out/{target.name}/{profile.name}"
 
 [profile.debug]
 default = true
-opt = 0
+optimize = false
 debug = true
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 [profile.release]
-opt = 2
+optimize = true
 debug = false
 simd = "scalarize"
-vectorize = false
-float_reassoc = false
 
 # a MachOS program: a static x86_64 ELF linked at 4 MiB
 [target.machos]
-isa  = "x86_64"
-os   = "freestanding"
+arch = "x86_64"
+isa = "x86-64"
+sys  = "freestanding"
 abi  = "sysv64"
 of   = "elf"
 base = 0x400000
@@ -33,7 +30,7 @@ base = 0x400000
 [artifact.posixtest]
 kind = "bin"
 entry = "main.mach"
-out = "posixtest"
+out = "{project.work}/posixtest"
 targets = ["machos"]
 link = []
 need = []
@@ -44,7 +41,7 @@ path = "../../sdk"
 [artifact.ramtest]
 kind = "bin"
 entry = "ramtest.mach"
-out = "ramtest"
+out = "{project.work}/ramtest"
 targets = ["machos"]
 link = []
 need = []
@@ -52,7 +49,7 @@ need = []
 [artifact.smptest]
 kind = "bin"
 entry = "smptest.mach"
-out = "smptest"
+out = "{project.work}/smptest"
 targets = ["machos"]
 link = []
 need = []
@@ -60,7 +57,7 @@ need = []
 [artifact.threadtest]
 kind = "bin"
 entry = "threadtest.mach"
-out = "threadtest"
+out = "{project.work}/threadtest"
 targets = ["machos"]
 link = []
 need = []
@@ -68,7 +65,7 @@ need = []
 [artifact.iommtest]
 kind = "bin"
 entry = "iommtest.mach"
-out = "iommtest"
+out = "{project.work}/iommtest"
 targets = ["machos"]
 link = []
 need = []
@@ -76,7 +73,7 @@ need = []
 [artifact.securitytest]
 kind = "bin"
 entry = "securitytest.mach"
-out = "securitytest"
+out = "{project.work}/securitytest"
 targets = ["machos"]
 link = []
 need = []
@@ -84,7 +81,7 @@ need = []
 [artifact.fatreplace]
 kind = "bin"
 entry = "fatreplace.mach"
-out = "fatreplace"
+out = "{project.work}/fatreplace"
 targets = ["machos"]
 link = []
 need = []

@@ -8,6 +8,9 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.bool.bool;
+use std.chrono.time;
+use std.sync.cancel;
+use std.types.option.opt;
 
 # the address of `name` into *out (host order); 1, or 0 when it has none
 pub fun lookup(name: *u8, out: *u32) u8 {
@@ -17,7 +20,11 @@ pub fun lookup(name: *u8, out: *u32) u8 {
         ret 1;
     }
     var a: ip.IPv4;
-    val r: res[bool, types.Error] = dns.resolve(name::str, ?a);
+    var scope: cancel.Scope;
+    val made: cancel.Operation = cancel.make_root(?scope, opt[time.Instant].none{});
+    if (sel made.err) { ret 0; }
+    fin { cancel.dnit(?scope); }
+    val r: res[bool, types.Error] = dns.resolve(?scope, name::str, ?a);
     if (sel r.ok) {
         if (r.ok) {
             @out = ip.ipv4_to_u32(a);

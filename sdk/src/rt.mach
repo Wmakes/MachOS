@@ -9,7 +9,7 @@ use boot: sdk.start; # keeps sdk_envp linked in
 #[naked]
 #[symbol("_start")]
 fun entry() {
-    asm x86_64 {
+    asm x86-64 {
         and rsp, -16
         mov [sdk_envp], rdx
         call umain

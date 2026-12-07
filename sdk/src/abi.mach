@@ -108,7 +108,9 @@ pub val THREAD_NAME: u64 = 97; # (set, buffer, capacity, tid or 0)
 pub val AFFINITY: u64 = 98; # (set, words, capacity, required words)
 pub val STACK_BOUNDS: u64 = 99; # (*low, *high): initial user stack
 pub val READDIR_LONG: u64 = 100; # (fd, index, *LongEntry), names up to 255 bytes
-pub val COUNT: u64 = 101;
+pub val FUTEX_WAIT32: u64 = 101; # (*u32 word, expected u32, timeout ms or 0)
+pub val FUTEX_WAKE32: u64 = 102; # (*u32 word, how many) -> how many were woken
+pub val COUNT: u64 = 103;
 
 pub val QUEUE_ADD: u64 = 1;
 pub val QUEUE_DEL: u64 = 2;

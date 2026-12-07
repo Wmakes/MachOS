@@ -33,7 +33,7 @@ fun start(t: u64) {
         argv[3] = nil;
     }
     val h:   i32 = fds[t]::i32;
-    val pid: i64 = os.spawn_redirected("/bin/login", ?argv[0], os.environ(), h::usize, h::usize, h::usize);
+    val pid: i64 = os.spawn_redirected("/bin/login", ?argv[0], os.Environment.inherit{}, h::usize, h::usize, h::usize);
     if (pid < 0) {
         pids[t] = 0;
         if (t == 0) { io.fail("init", "cannot start a session", pid); }
@@ -56,7 +56,7 @@ fun rescue_shell() {
         var argv: [2]*u8;
         argv[0] = "-sh";
         argv[1] = nil;
-        val pid: i64 = machos.spawn_grouped("/bin/sh", ?argv[0], os.environ());
+        val pid: i64 = machos.spawn_grouped("/bin/sh", ?argv[0], os.Environment.inherit{});
         if (pid < 0) {
             io.fail("init", "cannot start a shell", pid);
             io.sleep_ms(1000);

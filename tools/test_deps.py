@@ -110,11 +110,12 @@ class DependencyCheckout(unittest.TestCase):
         for name, spec in manifest["dep"].items():
             with self.subTest(dependency=name):
                 repository = "machos-std" if name == "std" else "mach-" + name
-                expected = project / "sources/tls" if name == "tls" else self.checkout / "deps" / repository
+                expected = (project / "sources/tls" if name == "tls" else
+                            self.checkout / "out/headless/test-std" if name == "std" else
+                            self.checkout / "deps" / repository)
                 self.assertEqual(Path(spec["path"]), expected)
-        run(["git", "apply", "--reverse", "--check", "--directory",
-             str(project.relative_to(self.checkout) / "sources/tls"),
-             "tools/patches/mach-tls-pki-0.4-tests.patch"], self.checkout, self.env)
+        self.assertEqual((project / "sources/tls/src/cert/bundle.mach").read_bytes(),
+                         (self.checkout / "deps/mach-tls/src/cert/bundle.mach").read_bytes())
         for module in self.modules:
             self.assertEqual(run(["git", "status", "--porcelain"],
                                  self.checkout / module["path"], self.env), "")

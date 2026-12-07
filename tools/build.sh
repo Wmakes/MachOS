@@ -13,4 +13,5 @@ for binary in userland/out/machos/"$PROFILE"/bin/*; do
 done
 (cd kernel && mach dep pull . >/dev/null && mach build . -t kernel -p "$PROFILE")
 (cd userland && mach dep pull . >/dev/null && mach build . -t machos -p "$PROFILE")
-tools/machboot.sh release >/dev/null
+mach dep pull machboot >/dev/null
+mach build machboot -t uefi -p release

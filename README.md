@@ -20,7 +20,7 @@ A small Unix-like operating system for x86_64, written in [mach](https://machlan
 - **Boot**: `machboot`, its own UEFI boot loader (also written in mach), dual boot with Windows, a live ISO that runs from memory and can install itself
 - **Storage**: AHCI and NVMe disks, GPT, ext2 (the root), FAT32 and exFAT (USB sticks, the EFI partition), `fsck`
 - **Devices**: xHCI USB with hubs and hotplug, PS/2 and USB keyboards, framebuffer and serial consoles, RTC with time zones
-- **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `nano`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
+- **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `edit`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
 ## Try it
 
 You don't need to build MachOS from source to try it out! Prebuilt ISO images are available on the project's GitHub Releases page.
@@ -117,38 +117,38 @@ install
 
 ### Prerequisites
 
-You need the [Mach compiler](https://github.com/briar-systems/mach) (version **6.10**) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
+You need the [Mach compiler](https://github.com/briar-systems/mach) (version **7.x**) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
 
 ### Linux
 
 **Arch Linux / Manjaro / EndeavourOS**
 
 ```bash
-sudo pacman -S lld gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
+sudo pacman -S gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
 ```
 
 **Debian / Ubuntu / Linux Mint**
 
 ```bash
-sudo apt install lld gdisk e2fsprogs mtools xorriso qemu-system-x86 ovmf python3
+sudo apt install gdisk e2fsprogs mtools xorriso qemu-system-x86 ovmf python3
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install lld gdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python3
+sudo dnf install gdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python3
 ```
 
 **openSUSE Tumbleweed / Leap**
 
 ```bash
-sudo zypper install lld gptfdisk e2fsprogs mtools xorriso qemu-x86 ovmf python3
+sudo zypper install gptfdisk e2fsprogs mtools xorriso qemu-x86 ovmf python3
 ```
 
 **Alpine Linux**
 
 ```bash
-sudo apk add lld gptfdisk e2fsprogs mtools xorriso qemu-system-x86_64 ovmf python3 bash
+sudo apk add gptfdisk e2fsprogs mtools xorriso qemu-system-x86_64 ovmf python3 bash
 ```
 
 Package names and availability may vary depending on your distribution and version. Some systems may require additional repositories or packages.
@@ -156,7 +156,7 @@ Package names and availability may vary depending on your distribution and versi
 
 **WSL2 is the recommended approach for Windows users.** Install a Linux distribution under WSL2 and follow its corresponding Linux installation instructions above. (or you can switch to Linux full-time which is better anyway :))
 
-So far, I have only built and tested MachOS on Arch Linux. Other Linux distributions should work with the dependencies listed above, but they have not been verified. Building under WSL2 is also untested.
+Local development builds have been tested on Arch Linux. GitHub Actions builds and runs the full release test suite on Ubuntu 24.04. Other Linux distributions and WSL2 have not been verified.
 
 
 ### Testing and Running
@@ -169,6 +169,7 @@ tools/run.sh release      # Build and boot an optimized release
 tools/run.sh --fresh      # Start with a fresh disk image
 tools/iso.sh              # Build the live ISO (out/machos.iso)
 tools/test.py             # Run all tests
+tools/test.py -p release  # Run the full release suite used by CI
 tools/test.py wget tcp    # Run only the specified tests
 ```
 

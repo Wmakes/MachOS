@@ -24,12 +24,12 @@ on:
         type: boolean
         default: false
       quick_tests:
-        description: "Run the quick host-side tests (tools/test_deps.py, tools/test_cabundle.py) before building"
+        description: "Run host and dependency tests before building"
         required: true
         type: boolean
-        default: false
+        default: true
       mach_version:
-        description: "Mach compiler version, e.g. 6.10.1 (empty = latest)"
+        description: "Mach compiler version (empty = latest stable release)"
         required: false
         type: string
         default: ""
@@ -92,29 +92,13 @@ jobs:
       - name: install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y lld gdisk e2fsprogs mtools xorriso python3
-          command -v lld-link sgdisk mke2fs debugfs mcopy xorriso
+          sudo apt-get install -y gdisk e2fsprogs mtools xorriso python3
+          command -v sgdisk mke2fs debugfs mcopy xorriso
 
       - name: install mach
-        env:
-          MACH_VERSION: ${{ inputs.mach_version }}
-        run: |
-          base=https://github.com/briar-systems/mach/releases
-          if [ -n "$MACH_VERSION" ]; then
-            ver="${MACH_VERSION#v}"
-          else
-            tag=$(curl -fsSI "$base/latest" | tr -d '\r' | grep -i '^location:' | sed 's|.*/tag/||')
-            ver="${tag#v}"
-          fi
-          [ -n "$ver" ] || { echo "::error::could not resolve mach version"; exit 1; }
-          f="mach-$ver-x86_64-linux.tar.gz"
-          dest="$RUNNER_TEMP/mach-bin"; dl="$RUNNER_TEMP/mach-dl"
-          mkdir -p "$dest" "$dl"
-          curl -fsSL -o "$dl/$f" "$base/download/v$ver/$f"
-          curl -fsSL -o "$dl/SHA256SUMS" "$base/download/v$ver/SHA256SUMS"
-          (cd "$dl" && grep " $f\$" SHA256SUMS | sha256sum -c -)
-          tar -xzf "$dl/$f" -C "$dest"
-          echo "$dest" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-mach
+        with:
+          version: ${{ inputs.mach_version }}
 
       - name: quick tests
         if: ${{ inputs.quick_tests }}
@@ -122,6 +106,8 @@ jobs:
           mach info
           python3 tools/test_deps.py
           python3 tools/test_cabundle.py
+          mach dep pull kernel
+          mach test kernel -t host -p release -a ethernet-tests -a memory-tests -a console-tests -a drbg-tests
 
       - name: build ISO
         env:

@@ -40,6 +40,7 @@ use netdrivers: machos.dev.netdrivers;
 use xhci:   machos.dev.xhci;
 use dsk:    machos.dev.disk;
 use smp:    machos.arch.x86_64.smp;
+use random: machos.kern.random;
 
 var boot: info.BootInfo;
 # the boot stack, in the kernel image so it stays mapped once machboot's
@@ -60,6 +61,10 @@ fun kmain(handoff: u64) {
     if (err != nil) { kprint.panic(err); }
     val have_fb: u8 = fbcon.init(?boot.fb);
     console_level_from_cmdline();
+
+    if (random.init(?boot.entropy[0], boot.entropy_len) == 0) {
+        kprint.panic("secure random entropy is unavailable.\nThis machine or VM does not provide the required entropy source.\nIf this is a VM, check that its CPU flags are correct. On real hardware, open an issue at https://github.com/Wmakes/MachOS/issues.\0");
+    }
 
     kprint.level(kprint.NOTICE);
     kprint.puts("MachOS \0");
@@ -244,9 +249,14 @@ fun kmain(handoff: u64) {
     val us: u64 = cpu.us_since_boot(cpu.rdtsc());
     kprint.dec(us / 1000);
     kprint.puts(" ms, starting /bin/init\0");
-    if (rescue() != 0) { kprint.puts(" (rescue mode)\0"); }
+    val rescue_mode: u8 = rescue();
+    if (rescue_mode != 0) { kprint.puts(" (rescue mode)\0"); }
     kprint.putc(10);
-    val pid: u64 = sys.spawn_init("/bin/init\0", rescue());
+    # Once the normal login UI owns tty1, keep routine asynchronous kernel
+    # messages in dmesg instead of writing through its prompt. Explicit debug
+    # boots and rescue mode retain the live kernel console.
+    if (rescue_mode == 0 && kprint.console_level() == kprint.INFO) { kprint.set_console_level(kprint.WARN); }
+    val pid: u64 = sys.spawn_init("/bin/init\0", rescue_mode);
     if (abi.is_err(pid) != 0) {
         kprint.puts("/bin/init: \0");
         kprint.panic(abi.err_name(pid));
@@ -286,7 +296,7 @@ fun put32(at: u64, v: u64) { @(at::*u32) = (v & 0xFFFFFFFF)::u32; }
 #[naked]
 #[symbol("ap_entry64")]
 fun ap_entry64() {
-    asm x86_64 {
+    asm x86-64 {
         mov rax, [ap_cr3]
         mov cr3, rax
         call ap_main
@@ -614,7 +624,7 @@ fun mount_root() {
 #[naked]
 #[symbol("_start")]
 fun start() {
-    asm x86_64 {
+    asm x86-64 {
         lea rsp, [boot_stack]
         add rsp, 65536
         call kmain

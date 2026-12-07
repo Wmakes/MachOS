@@ -39,7 +39,7 @@ val STUB_SIZE: u64 = 16;
 #[align(16)]
 #[symbol("isr_stubs")]
 fun isr_stubs() {
-    asm x86_64 {
+    asm x86-64 {
         .byte 0x6a, 0x00, 0x6a, 0x00 :: writes()
         jmp isr_common
         .byte 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 :: writes()
@@ -241,7 +241,7 @@ fun isr_stubs() {
 #[naked]
 #[symbol("isr_common")]
 fun isr_common() {
-    asm x86_64 {
+    asm x86-64 {
         push rax
         push rbx
         push rcx
@@ -272,7 +272,7 @@ fun isr_common() {
 #[naked]
 #[symbol("isr_return")]
 pub fun isr_return() {
-    asm x86_64 {
+    asm x86-64 {
         lea rdi, [rsp + 512]
         call validate_user_return
         .byte 0x48, 0x0f, 0xae, 0x0c, 0x24 :: writes()
@@ -302,7 +302,7 @@ pub val FPU_AREA: u64 = 512; # fxsave image below every Frame
 #[naked]
 #[symbol("idt_load")]
 fun idt_load(p: *Pointer) {
-    asm x86_64 {
+    asm x86-64 {
         lidt [rdi]
         ret
     }

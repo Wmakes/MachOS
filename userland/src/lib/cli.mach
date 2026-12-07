@@ -269,7 +269,7 @@ pub fun dir_next(d: *Dir) i64 {
 }
 
 pub fun dir_close(d: *Dir) {
-    os.directory_close(?d.cursor);
+    os.directory_dnit(?d.cursor);
     close(d.handle);
 }
 
@@ -291,8 +291,8 @@ pub fun kind_of(mode: u32) u64 {
 # and wait for it: its exit code, 128 + the signal that ended it, or a
 # negative native code when it could not start
 pub fun run_program(path: *u8, argv: **u8, envp: **u8) i64 {
-    var e: **u8 = envp;
-    if (e == nil) { e = os.environ(); }
+    var e: os.Environment = os.Environment.inherit{};
+    if (envp != nil) { e = os.Environment.given{envp}; }
     val pid: i64 = os.spawn(path, argv, e);
     if (pid < 0) { ret pid; }
     var st: os.ProcessStatus;

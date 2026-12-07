@@ -6,14 +6,14 @@ can be discussed before implementation.
 
 ## Getting started
 
-Fork the repository and create a branch from `main`. Clone your fork, then run
+Fork the repository and create a branch from `dev`. Clone your fork, then run
 `tools/deps.sh` to initialize the pinned dependencies under `deps/` and prepare
 the generated compatibility copies. No sibling checkouts are required.
 
 Use Mach 6.10.x. On Arch Linux, the host tools can be installed with:
 
 ```sh
-sudo pacman -S lld gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
+sudo pacman -S gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
 ```
 
 Build and boot with:

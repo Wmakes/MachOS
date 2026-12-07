@@ -668,7 +668,7 @@ msgstr "Sauver l'espace modifié ?  "
 msgid "  Help"
 msgstr "  Aide"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

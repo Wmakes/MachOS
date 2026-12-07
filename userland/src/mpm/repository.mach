@@ -5,7 +5,7 @@ use sdk.abi;
 use sdk.sys;
 use A: std.allocator;
 use std.allocator.arena;
-use std.data.toml;
+use toml: toml.lib.toml;
 use std.system.os;
 use std.types.error.err;
 use std.types.option.opt;
@@ -101,7 +101,7 @@ fun parse(blob: *fs.Blob, storage: *arena.Arena, table: *toml.Table) u8 {
     val initialized: err[A.Error] = arena.init(storage, pkg.allocator(), 65536);
     if (sel initialized.err) { ret 0; }
     var scratch: A.Allocator;
-    val made:    err[A.Error] = arena.make(?scratch, storage);
+    val made:    err[A.Error] = arena.allocator(?scratch, storage);
     if (sel made.err) { ret 0; }
     val parsed: res[toml.Table, toml.TomlError] = toml.parse(?scratch, blob.data::str);
     if (sel parsed.err) { ret 0; }
@@ -111,7 +111,7 @@ fun parse(blob: *fs.Blob, storage: *arena.Arena, table: *toml.Table) u8 {
 
 fun hash_ok(data: *u8, len: u64, expected: *u8) u8 {
     if (io.len(expected) != 64) { ret 0; }
-    var state: sha.State = sha.init();
+    var state: sha.State = sha.make();
     sha.update(?state, data, len::usize);
     var digest: [32]u8;
     sha.final(?state, ?digest[0]);
@@ -361,9 +361,9 @@ fun index(blob: *fs.Blob, release: *Release) u8 {
             k = k + 1;
         }
         if (k < 5 || p.filename[0] == 46 || io.eq(?p.filename[k - 4], 4, ".mpa", 4) == 0) { ret 0; }
-        val protected: opt[u8] = toml.get_bool(t, "protected");
+        val protected: opt[u1] = toml.get_bool(t, "protected");
         if (sel protected.none) { ret 0; }
-        p.protected = protected.some;
+        p.protected = protected.some::u8;
         var j: usize = 0;
         for (j < i) {
             if (io.streq(?entries[j].filename[0], ?p.filename[0]) != 0 || (io.streq(?entries[j].name[0], ?p.name[0]) != 0 && pkg.compare(?entries[j].version[0], ?p.version[0]) == 0)) { ret 0; }

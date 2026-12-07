@@ -666,7 +666,7 @@ msgstr "Lagre endret buffer?  "
 msgid "  Help"
 msgstr "  Hjelp"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."

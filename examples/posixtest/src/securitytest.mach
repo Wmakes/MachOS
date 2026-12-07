@@ -232,7 +232,7 @@ fun privilege_bits() u8 {
 
 #[naked]
 fun restore_frame(address: u64) {
-    asm x86_64 {
+    asm x86-64 {
         mov rsp, rdi
         mov rax, 41
         syscall
@@ -242,8 +242,9 @@ fun restore_frame(address: u64) {
 
 #[naked]
 fun invalid_stack() {
-    asm x86_64 {
-        mov rsp, 0x800000000000
+    asm x86-64 {
+        mov rsp, 1
+        shl rsp, 47
         mov rax, 16
         syscall
         .byte 0x0f, 0x0b :: writes()

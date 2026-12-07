@@ -501,7 +501,7 @@ msgstr "mpm: odświeżono zweryfikowane stabilne repozytorium\n"
 msgid "mpm: WARNING: unsigned package: "
 msgstr "mpm: OSTRZEŻENIE: niepodpisany pakiet: "
 
-# nano
+# edit
 msgid "New Buffer"
 msgstr "Nowy bufor"
 
@@ -658,8 +658,8 @@ msgstr "Zapisać zmodyfikowany bufor?  "
 msgid "  Help"
 msgstr "  Pomoc"
 
-msgid "Main nano help text"
-msgstr "Główna pomoc nano"
+msgid "Edit help"
+msgstr "Pomoc edytora"
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."
 msgstr " W pytaniach: Enter zatwierdza, ^C anuluje, ^U czyści."

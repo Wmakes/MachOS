@@ -668,7 +668,7 @@ msgstr "Değiştirilen tamponu kaydet?  "
 msgid "  Help"
 msgstr "  Yardım"
 
-msgid "Main nano help text"
+msgid "Edit help"
 msgstr ""
 
 msgid " In prompts: Enter accepts, ^C cancels, ^U clears."
