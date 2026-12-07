@@ -105,6 +105,14 @@ def prepare():
     assert upstream.count(marker) == 1
     write_changed(source / 'meson.build', upstream.replace(marker,
         "if host_machine.system() == 'machos'\n\tsubdir('sysdeps/machos')\nelif host_machine.system() == 'linux'"))
+    # Clang 19 instantiates the missing-sysdep diagnostic even in the discarded
+    # non-template if-constexpr branch. Keep recvfrom's recvmsg fallback intact.
+    patch = ROOT / 'libc/mlibc-optional-recvfrom.patch'
+    applied = subprocess.run(['git', '-C', source, 'apply', '--reverse', '--check', patch],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if applied.returncode:
+        run(['git', '-C', source, 'apply', '--check', patch])
+        run(['git', '-C', source, 'apply', patch])
     return source
 
 

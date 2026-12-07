@@ -13,6 +13,10 @@ Set `CC` and `CXX` to matching compiler versions (CI uses `clang-19` and
 The first build downloads immutable revisions from `sources.toml`. Subsequent
 builds reuse the sources under `out/libc/sources`.
 
+The build applies `mlibc-optional-recvfrom.patch` to the pinned source so that
+Clang 19 accepts an unavailable optional syscall hook. The existing `recvmsg`
+fallback remains in use when the direct `recvfrom` hook is absent.
+
 From the repository root:
 
 ```sh
