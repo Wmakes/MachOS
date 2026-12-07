@@ -117,7 +117,7 @@ install
 
 ### Prerequisites
 
-You need the [Mach compiler](https://github.com/briar-systems/mach) (version **6.10**) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
+You need the [Mach compiler](https://github.com/briar-systems/mach) (version **7.x**) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
 
 ### Linux
 
@@ -156,7 +156,7 @@ Package names and availability may vary depending on your distribution and versi
 
 **WSL2 is the recommended approach for Windows users.** Install a Linux distribution under WSL2 and follow its corresponding Linux installation instructions above. (or you can switch to Linux full-time which is better anyway :))
 
-So far, I have only built and tested MachOS on Arch Linux. Other Linux distributions should work with the dependencies listed above, but they have not been verified. Building under WSL2 is also untested.
+Local development builds have been tested on Arch Linux. GitHub Actions builds and runs the full release test suite on Ubuntu 24.04. Other Linux distributions and WSL2 have not been verified.
 
 
 ### Testing and Running
@@ -169,6 +169,7 @@ tools/run.sh release      # Build and boot an optimized release
 tools/run.sh --fresh      # Start with a fresh disk image
 tools/iso.sh              # Build the live ISO (out/machos.iso)
 tools/test.py             # Run all tests
+tools/test.py -p release  # Run the full release suite used by CI
 tools/test.py wget tcp    # Run only the specified tests
 ```
 
