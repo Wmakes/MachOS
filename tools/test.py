@@ -1198,6 +1198,17 @@ TESTS = [
      ["command not found", "status 127", "or-ok", "and-ok",
       "single $? quotes a   b", "/etc", "from-script"]),
 
+    ("shell-exec", False, True,
+     ["wait:" + P,
+      "send:echo 'test \"$$\" = \"$(cat /tmp/exec-pid)\"; echo exec-pid $?; echo exec-env \"$EXEC_VALUE\"' > /tmp/exec-child; sh -c 'echo $$ > /tmp/exec-pid; EXEC_VALUE=passed exec sh /tmp/exec-child; touch /tmp/exec-returned'; test -e /tmp/exec-returned; echo exec-returned-status $?\\n", "wait:" + P,
+      "send:sh -c 'exec -- /bin/false'; echo exec-exit-status $?; sh -c 'exec /no-such-exec; true'; echo exec-missing-status $?; echo invalid > /tmp/exec-noexec; chmod 644 /tmp/exec-noexec; sh -c 'exec /tmp/exec-noexec; true'; echo exec-permission-status $?\\n", "wait:" + P,
+      "send:sh -c 'exec echo \"quoted argument\" > /tmp/exec-output'; cat /tmp/exec-output; sh -c 'exec 3>&1 1>/tmp/exec-split; echo exec-original >&3; echo exec-redirected'; cat /tmp/exec-split\\n", "wait:" + P,
+      "send:echo 'exec 3>/tmp/exec-fd; echo exec-kept >&3; exec 3>&-; echo closed >&3' > /tmp/exec-script; sh /tmp/exec-script; echo exec-closed-status $?; cat /tmp/exec-fd; exec echo exec-pipeline | cat; echo exec-parent-alive; exec sleep 0.1 & wait; echo exec-background $?\\n", "wait:" + P],
+     ["exec-pid 0", "exec-env passed", "exec-returned-status 1",
+      "exec-exit-status 1", "exec-missing-status 127", "exec-permission-status 126",
+      "quoted argument", "exec-original", "exec-redirected", "exec-closed-status 1",
+      "exec-kept", "exec-pipeline", "exec-parent-alive", "exec-background 0"]),
+
     ("hostname-prompt", False, False,
      ["wait:" + P, "send:echo prompt-check > /proc/sys/kernel/hostname\\n",
       "wait:root@prompt-check", "send:uname -n; echo machos > /proc/sys/kernel/hostname\\n",
