@@ -2,7 +2,7 @@ name: Release ISO
 
 # manual: Actions tab -> Release ISO -> Run workflow.
 # builds the live ISO (tools/iso.sh) and either leaves it as a downloadable
-# artifact or publishes it straight to a GitHub release (MachOS-X.Y.Z.iso).
+# artifact or publishes it straight to a GitHub release (machos-X.Y.Z.iso).
 # the version comes from kernel/mach.toml unless you type one.
 
 on:
@@ -115,13 +115,13 @@ jobs:
         run: |
           mach info
           mkdir -p dist
-          tools/iso.sh "dist/MachOS-$VERSION.iso"
+          tools/iso.sh "dist/machos-$VERSION.iso"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: MachOS-${{ steps.ver.outputs.version }}-iso
-          path: dist/MachOS-*.iso
+          name: machos-${{ steps.ver.outputs.version }}-iso
+          path: dist/machos-*.iso
           if-no-files-found: error
 
   release:
@@ -134,7 +134,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: MachOS-*-iso
+          pattern: machos-*-iso
           path: dist
           merge-multiple: true
 
@@ -148,4 +148,4 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           # notes = GitHub's list of commits/PRs since the previous release
           generate_release_notes: true
-          files: dist/MachOS-*.iso
+          files: dist/machos-*.iso
