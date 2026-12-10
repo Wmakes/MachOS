@@ -1,0 +1,364 @@
+# Offline documentation: topic lookup, a filtered index, and a linked page reader.
+use std.runtime;
+use os: std.system.os;
+use io: userland.lib.cli;
+use opt: userland.lib.options;
+use term: userland.ui.term;
+use utf8: userland.lib.utf8;
+
+val NONE: u64 = 0xFFFFFFFFFFFFFFFF;
+val BASE: *u8 = "/usr/share/wiki/";
+rec Topic { id: [64]u8; title: [128]u8; summary: [256]u8; }
+rec Visit { topic: u64; top: u64; }
+var topics: [256]Topic;
+var count: u64;
+var index_data: [131072]u8;
+var text: [262144]u8;
+var text_len: u64;
+var starts: [32768]u64;
+var ends: [32768]u64;
+var lines: u64;
+var links_data: [16384]u8;
+var links: [128]u64;
+var link_count: u64;
+var link: u64 = NONE;
+var current: u64 = NONE;
+var top: u64;
+var visits: [64]Visit;
+var depth: u64;
+var matches: [256]u64;
+var matched: u64;
+var selected: u64;
+var query: [128]u8;
+var query_len: u64;
+var picking_links: u8;
+var note: *u8 = nil;
+
+fun lower(c: u8) u8 { if (c >= 65 && c <= 90) { ret c + 32; } ret c; }
+fun contains(p: *u8, n: u64, q: *u8, m: u64) u8 {
+    var i: u64 = 0;
+    for (i + m <= n) {
+        var j: u64 = 0;
+        for (j < m && lower(p[i + j]) == lower(q[j])) { j = j + 1; }
+        if (j == m) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+fun copy(dst: *u8, cap: u64, src: *u8, n: u64) {
+    if (n >= cap) { n = cap - 1; }
+    io.copy(dst, src, n); dst[n] = 0;
+}
+fun safe_id(p: *u8, n: u64) u8 {
+    if (n == 0 || n >= 64) { ret 0; }
+    var i: u64 = 0;
+    for (i < n) {
+        if (!((p[i] >= 97 && p[i] <= 122) || (p[i] >= 48 && p[i] <= 57) || (i > 0 && p[i] == 45))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+fun read_file(path: *u8, out: *u8, cap: u64) u64 {
+    val h: i64 = io.open_mode(path, os.O_RDONLY, 0);
+    if (h < 0) { ret NONE; }
+    fin { io.close(h); }
+    var n: u64 = 0;
+    for (n < cap) {
+        val got: i64 = io.read(h, ?out[n], cap - n);
+        if (got < 0) { ret NONE; }
+        if (got == 0) { ret n; }
+        n = n + got::u64;
+    }
+    var extra: u8;
+    if (io.read(h, ?extra, 1) != 0) { ret NONE; }
+    ret n;
+}
+fun lookup(p: *u8, n: u64) u64 {
+    var i: u64 = 0;
+    for (i < count) {
+        if (io.eq(p, n, ?topics[i].id[0], io.len(?topics[i].id[0])) != 0) { ret i; }
+        i = i + 1;
+    }
+    ret NONE;
+}
+fun load_index() u8 {
+    val n: u64 = read_file("/usr/share/wiki/index.tsv", ?index_data[0], 131072);
+    if (n == NONE || n == 0) { ret 0; }
+    var i: u64 = 0;
+    for (i < n) {
+        if (count == 256) { ret 0; }
+        val start: u64 = i;
+        for (i < n && index_data[i] != 9 && index_data[i] != 10) { i = i + 1; }
+        if (i == n || index_data[i] != 9 || safe_id(?index_data[start], i - start) == 0 || lookup(?index_data[start], i - start) != NONE) { ret 0; }
+        copy(?topics[count].id[0], 64, ?index_data[start], i - start);
+        i = i + 1;
+        val title: u64 = i;
+        for (i < n && index_data[i] != 9 && index_data[i] != 10) { i = i + 1; }
+        if (i == n || index_data[i] != 9) { ret 0; }
+        copy(?topics[count].title[0], 128, ?index_data[title], i - title);
+        i = i + 1;
+        val summary: u64 = i;
+        for (i < n && index_data[i] != 10) { i = i + 1; }
+        copy(?topics[count].summary[0], 256, ?index_data[summary], i - summary);
+        count = count + 1; i = i + 1;
+    }
+    ret 1;
+}
+fun path(id: u64, suffix: *u8, out: *u8) {
+    val n: u64 = io.len(BASE);
+    io.copy(out, BASE, n);
+    val m: u64 = io.len(?topics[id].id[0]);
+    io.copy(?out[n], ?topics[id].id[0], m);
+    io.copy(?out[n + m], suffix, io.len(suffix) + 1);
+}
+fun body_height() u64 { ret term.height() - 3; }
+fun last_top() u64 { if (lines <= body_height()) { ret 0; } ret lines - body_height(); }
+fun index_page() u8 {
+    lines = 0;
+    var at: u64 = 0;
+    val width: u64 = term.width() - 1;
+    for (at < text_len) {
+        if (lines == 32768) { ret 0; }
+        val begin: u64 = at;
+        var columns: u64 = 0;
+        var space: u64 = NONE;
+        for (at < text_len && text[at] != 10) {
+            val bytes: u64 = utf8.sequence(?text[0], at, text_len);
+            val cells: u64 = utf8.width(utf8.decode(?text[0], at, text_len));
+            if (columns + cells > width) { brk; }
+            if (text[at] == 32 && at > begin) { space = at; }
+            columns = columns + cells; at = at + bytes;
+        }
+        var stop: u64 = at;
+        if (at < text_len && text[at] != 10 && space != NONE) { stop = space; at = space + 1; }
+        or (at < text_len && text[at] == 10) { at = at + 1; }
+        if (at == begin) { at = at + 1; stop = at; }
+        starts[lines] = begin; ends[lines] = stop; lines = lines + 1;
+    }
+    ret 1;
+}
+fun load_page(id: u64, interactive: u8) u8 {
+    var filename: [256]u8;
+    path(id, ".txt", ?filename[0]);
+    val n: u64 = read_file(?filename[0], ?text[0], 262144);
+    if (n == NONE) { current = NONE; text_len = 0; lines = 0; note = "Cannot read this wiki page"; ret 0; }
+    text_len = n;
+    if (interactive != 0 && index_page() == 0) { note = "Wiki page has too many lines"; ret 0; }
+    current = id; top = 0; link = NONE; link_count = 0;
+    picking_links = 0; note = nil;
+    path(id, ".links", ?filename[0]);
+    val m: u64 = read_file(?filename[0], ?links_data[0], 16384);
+    if (m != NONE) {
+        var i: u64 = 0;
+        for (i < m && link_count < 128) {
+            val begin: u64 = i;
+            for (i < m && links_data[i] != 10) { i = i + 1; }
+            val target: u64 = lookup(?links_data[begin], i - begin);
+            if (target != NONE) { links[link_count] = target; link_count = link_count + 1; }
+            i = i + 1;
+        }
+    }
+    ret 1;
+}
+fun clipped(p: *u8, n: u64, columns: u64) {
+    var i: u64 = 0; var used: u64 = 0;
+    for (i < n) {
+        val bytes: u64 = utf8.sequence(p, i, n);
+        val cells: u64 = utf8.width(utf8.decode(p, i, n));
+        if (used + cells > columns) { brk; }
+        if (p[i] < 32 || p[i] == 127) { io.putc(32); }
+        or { io.outn(?p[i], bytes); }
+        used = used + cells; i = i + bytes;
+    }
+}
+fun label(p: *u8) { clipped(p, io.len(p), term.width() - 1); }
+fun filter() {
+    matched = 0; selected = 0;
+    var i: u64 = 0;
+    for (i < count) {
+        if (contains(?topics[i].id[0], io.len(?topics[i].id[0]), ?query[0], query_len) != 0 ||
+            contains(?topics[i].title[0], io.len(?topics[i].title[0]), ?query[0], query_len) != 0 ||
+            contains(?topics[i].summary[0], io.len(?topics[i].summary[0]), ?query[0], query_len) != 0) {
+            matches[matched] = i; matched = matched + 1;
+        }
+        i = i + 1;
+    }
+}
+fun listing() {
+    var i: u64 = 0;
+    for (i < matched) {
+        val t: *Topic = ?topics[matches[i]];
+        io.out(?t.id[0]); io.out("\t"); io.out(?t.summary[0]); io.putc(10);
+        i = i + 1;
+    }
+}
+fun draw_index() {
+    term.go(0, 0); term.reverse(1); label("wiki | Topics"); term.clear_eol(); term.reverse(0);
+    term.go(1, 0); io.out("Filter: "); clipped(?query[0], query_len, term.width() - 9); term.clear_eol();
+    var first: u64 = 0;
+    if (selected >= body_height()) { first = selected - body_height() + 1; }
+    var row: u64 = 0;
+    for (row < body_height()) {
+        term.go(row + 2, 0);
+        val i: u64 = first + row;
+        if (i < matched) {
+            val t: *Topic = ?topics[matches[i]];
+            term.reverse((i == selected)::u8);
+            var display: [512]u8;
+            val n: u64 = io.len(?t.id[0]);
+            io.copy(?display[0], ?t.id[0], n); io.copy(?display[n], "  ", 2);
+            copy(?display[n + 2], 512 - n - 2, ?t.summary[0], io.len(?t.summary[0]));
+            label(?display[0]);
+            term.clear_eol(); term.reverse(0);
+        } or {
+            if (matched == 0 && row == 0) { label("No matching topics"); }
+            term.clear_eol();
+        }
+        row = row + 1;
+    }
+    term.go(term.height() - 1, 0);
+    if (note != nil) { label(note); }
+    or { label("Type to filter | arrows select | Enter open | Ctrl+U clear | q/Ctrl+C quit"); }
+    term.clear_eol();
+}
+fun draw_page() {
+    term.go(0, 0); term.reverse(1);
+    io.out("wiki | "); clipped(?topics[current].title[0], io.len(?topics[current].title[0]), term.width() - 8);
+    term.clear_eol(); term.reverse(0);
+    var r: u64 = 0;
+    for (r < body_height()) {
+        term.go(r + 1, 0);
+        if (top + r < lines) { clipped(?text[starts[top + r]], ends[top + r] - starts[top + r], term.width() - 1); }
+        term.clear_eol(); r = r + 1;
+    }
+    term.go(term.height() - 2, 0);
+    if (note != nil) { label(note); }
+    or { io.out("Lines "); io.dec(top + 1); io.out("/"); io.dec(lines); }
+    term.clear_eol();
+    term.go(term.height() - 1, 0);
+    label("q/Ctrl+C quit | Backspace back | arrows/PgUp/PgDn scroll");
+    term.clear_eol();
+}
+fun append_key(out: *u8, n: *u64, k: u64) {
+    if ((k == 8 || k == 127) && @n > 0) { @n = utf8.previous(out, @n); }
+    or (k >= 32 && k <= 0x10FFFF) {
+        var encoded: [4]u8;
+        val bytes: u64 = utf8.encode(k::u32, ?encoded[0]);
+        if (bytes != 0 && @n + bytes < 128) { io.copy(?out[@n], ?encoded[0], bytes); @n = @n + bytes; }
+    }
+}
+fun draw_links() {
+    term.go(0, 0); term.reverse(1); label("wiki | Links"); term.clear_eol(); term.reverse(0);
+    term.go(1, 0); label("Choose a linked topic"); term.clear_eol();
+    var first: u64 = 0;
+    if (link >= body_height()) { first = link - body_height() + 1; }
+    var row: u64 = 0;
+    for (row < body_height()) {
+        term.go(row + 2, 0);
+        val i: u64 = first + row;
+        if (i < link_count) {
+            term.reverse((i == link)::u8);
+            label(?topics[links[i]].title[0]);
+            term.clear_eol(); term.reverse(0);
+        } or { term.clear_eol(); }
+        row = row + 1;
+    }
+    term.go(term.height() - 1, 0);
+    label("Enter open | arrows select | Backspace back | q/Ctrl+C quit"); term.clear_eol();
+}
+fun follow() {
+    if (link == NONE || link >= link_count || depth == 64) { ret; }
+    val previous: Visit = Visit{topic: current, top: top};
+    val target: u64 = links[link];
+    if (load_page(target, 1) != 0) { visits[depth] = previous; depth = depth + 1; }
+}
+fun back() {
+    if (depth == 0) { current = NONE; ret; }
+    val visit: Visit = visits[depth - 1];
+    if (load_page(visit.topic, 1) != 0) { depth = depth - 1; top = visit.top; }
+}
+fun interactive() u64 {
+    if (term.start(io.STDIN) == 0) { io.err("wiki: cannot open terminal\n"); ret 1; }
+    term.cursor(0);
+    var active: u8 = 1;
+    fin { if (active != 0) { term.stop(); } }
+    if (term.width() < 24 || term.height() < 8) { term.stop(); active = 0; io.err("wiki: terminal is too small\n"); ret 1; }
+    if (current != NONE && index_page() == 0) { ret 1; }
+    var redraw: u8 = 1;
+    for {
+        if (redraw != 0) {
+            if (current == NONE) { draw_index(); } or (picking_links != 0) { draw_links(); } or { draw_page(); }
+        }
+        val was_current: u64 = current;
+        val was_top: u64 = top;
+        val was_selected: u64 = selected;
+        val was_query_len: u64 = query_len;
+        val was_link: u64 = link;
+        val was_picking: u8 = picking_links;
+        val was_note: *u8 = note;
+        val k: u64 = term.key();
+        if (k == term.KEY_EOF || k == 3) { brk; }
+        note = nil;
+        if (current == NONE) {
+            if (k == 113 && query_len == 0) { brk; }
+            if (k == term.KEY_UP && selected > 0) { selected = selected - 1; }
+            or (k == term.KEY_DOWN && selected + 1 < matched) { selected = selected + 1; }
+            or (k == term.KEY_PGDN && matched > 0) { selected = selected + body_height(); if (selected >= matched) { selected = matched - 1; } }
+            or (k == term.KEY_PGUP) { if (selected > body_height()) { selected = selected - body_height(); } or { selected = 0; } }
+            or (k == term.KEY_HOME) { selected = 0; }
+            or (k == term.KEY_END && matched > 0) { selected = matched - 1; }
+            or (k == 10 && matched > 0) { load_page(matches[selected], 1); }
+            or (k == 21 || k == 27) { query_len = 0; filter(); }
+            or (k < 0x110000) { append_key(?query[0], ?query_len, k); filter(); }
+        } or (picking_links != 0) {
+            if (k == 113 || k == 81) { brk; }
+            if (k == term.KEY_UP && link > 0) { link = link - 1; }
+            or (k == term.KEY_DOWN && link + 1 < link_count) { link = link + 1; }
+            or (k == term.KEY_HOME) { link = 0; }
+            or (k == term.KEY_END) { link = link_count - 1; }
+            or (k == 9) { link = (link + 1) % link_count; }
+            or (k == 10) { picking_links = 0; follow(); }
+            or (k == 8 || k == 127 || k == term.KEY_LEFT) { picking_links = 0; link = NONE; }
+        } or {
+            if (k == 113 || k == 81) { brk; }
+            if (k == term.KEY_UP || k == 107) { if (top > 0) { top = top - 1; } }
+            or (k == term.KEY_DOWN || k == 106 || k == 10) { top = top + 1; }
+            or (k == term.KEY_PGDN || k == 32 || k == 102) { top = top + body_height(); }
+            or (k == term.KEY_PGUP || k == 98) { if (top > body_height()) { top = top - body_height(); } or { top = 0; } }
+            or (k == term.KEY_HOME || k == 103) { top = 0; }
+            or (k == term.KEY_END || k == 71) { top = last_top(); }
+            or (k == 9 && link_count > 0) { picking_links = 1; link = 0; }
+            or (k == 8 || k == 127 || k == term.KEY_LEFT) { back(); }
+            if (current != NONE && top > last_top()) { top = last_top(); }
+        }
+        redraw = (current != was_current || top != was_top || selected != was_selected ||
+            query_len != was_query_len || link != was_link || picking_links != was_picking || note != was_note)::u8;
+    }
+    ret 0;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (opt.standard(argc::u64, argv, "wiki", "usage: wiki [TOPIC]\n       wiki --list\n       wiki --search TEXT\n  Offline help. With no topic, browse and filter topics.\n  Redirect output to print plain text. Page keys: arrows, PgUp/PgDn, Tab for the link picker, Backspace back, q/Ctrl+C quit.\n  In a picker, use arrows to select and Enter to open.") != 0) { ret 0; }
+    var list: u8 = 0;
+    var topic: *u8 = nil;
+    if (argc == 2 && io.streq(argv[1], "--list") != 0) { list = 1; }
+    or (argc == 3 && io.streq(argv[1], "--search") != 0) {
+        if (io.len(argv[2]) >= 128) { io.err("wiki: search is too long\n"); ret 2; }
+        query_len = io.len(argv[2]); io.copy(?query[0], argv[2], query_len); list = 1;
+    }
+    or (argc == 2 && argv[1][0] != 45) { topic = argv[1]; }
+    or (argc != 1) { ret opt.error("wiki")::i64; }
+    if (load_index() == 0) { io.err("wiki: installed documentation is missing or invalid\n"); ret 1; }
+    filter();
+    if (topic != nil) {
+        current = lookup(topic, io.len(topic));
+        if (current == NONE) { io.err("wiki: unknown topic: "); io.err(topic); io.err("\nUse wiki --search TEXT to find a topic.\n"); ret 1; }
+        if (load_page(current, 0) == 0) { io.err("wiki: cannot read the topic\n"); ret 1; }
+    }
+    if (list != 0 || io.isatty(io.STDOUT) == 0 || io.isatty(io.STDIN) == 0) {
+        if (current != NONE) { ret (io.write_all(io.STDOUT, ?text[0], text_len) == 0)::i64; }
+        listing(); ret 0;
+    }
+    ret interactive()::i64;
+}

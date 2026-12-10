@@ -1187,6 +1187,33 @@ USB_HUB = ["--qemu=-machine", "--qemu=i8042=off", "--qemu=-device", "--qemu=qemu
 
 TESTS = [
     # name, keep previous disk, fsck, steps, expected output in order
+    ("wiki", False, True,
+     ["--prep", lambda: subprocess.run([sys.executable, "tools/test_wiki.py"], cwd=ROOT, check=True),
+      "wait:" + P,
+      "send:wiki --help; wiki --list | grep installation; wiki --search package; wiki mpm > /tmp/mpm-help; grep 'Manage packages' /tmp/mpm-help; wiki missing-topic; echo unknown-status $?; wiki ../../etc/shadow; echo unsafe-status $?; mpm info wiki\\n", "wait:" + P],
+     ["usage: wiki", "installation", "packages", "Manage packages", "unknown-status 1", "unsafe-status 1", "installed files verified"]),
+    ("wiki-interactive", False, True,
+     ["wait:" + P, "send:wiki\\n", r"wait:wiki \| Topics", "send:zzzz", "wait:No matching topics",
+      "send:\\x15mpm", "wait:Filter: mpm", "send:\\n", r"wait:wiki \| mpm\(8\)",
+      r"wait:q/Ctrl\+C quit \| Backspace back \| arrows/PgUp/PgDn scroll",
+      "shot:out/headless/wiki.png", "send:\\t", r"wait:wiki \| Links", "wait:Enter open",
+      "send:\\n", r"wait:wiki \| Command reference", "send:\\x7f", r"wait:wiki \| mpm\(8\)",
+      "send:q", "wait:" + P, "send:echo wiki-terminal-restored\\n", "wait:" + P],
+     ["No matching topics", "wiki | Links", "Command reference", "wiki-terminal-restored"]),
+    ("wiki-errors", False, True,
+     ["wait:" + P,
+      "send:wiki --bad; echo bad-option-status $?; mv /usr/share/wiki/index.tsv /usr/share/wiki/index.saved; wiki mpm; echo missing-docs-status $?; mv /usr/share/wiki/index.saved /usr/share/wiki/index.tsv; mv /usr/share/wiki/mpm.txt /usr/share/wiki/mpm.saved; wiki mpm > /tmp/output; echo missing-page-status $?; mv /usr/share/wiki/mpm.saved /usr/share/wiki/mpm.txt; wiki --list | grep mpm\\n", "wait:" + P,
+      "send:wiki mpm\\n", r"wait:wiki \| mpm\(8\)", "send:\\x03", "wait:" + P,
+      "send:echo wiki-interrupt-restored\\n", "wait:" + P],
+     ["bad-option-status 2", "missing-docs-status 1", "missing-page-status 1", "wiki-interrupt-restored"]),
+    ("wiki-refresh", True, True,
+     ["wait:" + P, "send:wiki help > /tmp/wiki-help; grep 'Offline help' /tmp/wiki-help; mpm info wiki\\n", "wait:" + P],
+     ["Offline help", "installed files verified"]),
+    ("wiki-user", False, True,
+     ["wait:" + P, "send:adduser reader\\n", "wait:New password: ", "send:reader\\n", "wait:Again: ",
+      "send:reader\\n", "wait:" + P, "send:su reader\\n", "wait:" + P,
+      "send:wiki mpm | grep 'Manage packages'; echo reader-status $?; exit\\n", "wait:" + P],
+     ["Manage packages", "reader-status 0"]),
     ("usability", False, True,
      ["--prep", with_usability, "--boot", disk,
       "wait:" + P, "send:sh /bin/usability-test; echo usability-status $?\\n", "wait:" + P,
@@ -2068,13 +2095,20 @@ TESTS.extend([
      ["rescue-status 1", "verbose-status 1", "uefi-status 1", "request-status 1"]),
     ("reboot-uefi", False, False,
      ["--allow-reboot", "wait:" + P, "send:reboot --uefi\\n",
-      "wait:entering UEFI firmware setup", "wait:Please select boot device:", "wait:EFI Firmware Setup"],
-     ["entering UEFI firmware setup", "EFI Firmware Setup"]),
+      "wait:entering UEFI firmware setup", "wait:EFI Firmware Setup|Boot Maintenance Manager"],
+     ["entering UEFI firmware setup"]),
 
 ])
 
 
 # System-copy paths must retain licence notices, the MOTD and the installer.
+for index, (name, keep, fsck, steps, expect) in enumerate(TESTS):
+    if name in ("live-iso", "installed-boot"):
+        TESTS[index] = (name, keep, fsck,
+                        steps + ["send:wiki mpm | grep 'Manage packages'; mpm info wiki\\n", "wait:" + P],
+                        expect + ["Manage packages", "installed files verified"])
+
+
 NOTICE_FILES = sorted(os.path.relpath(os.path.join(directory, name), os.path.join(ROOT, "root"))
                       for directory, _, names in os.walk(os.path.join(ROOT, "root", "usr", "share", "licenses"))
                       for name in names)

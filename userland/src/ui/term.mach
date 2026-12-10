@@ -34,6 +34,12 @@ pub fun start(h: i64) u8 {
 pub fun stop() {
     tmos.restore(tty::usize);
     io.msg("\x1b[0m\x1b[2J\x1b[H\0");
+    cursor(1);
+}
+
+pub fun cursor(on: u8) {
+    if (on != 0) { io.out("\x1b[?25h"); }
+    or { io.out("\x1b[?25l"); }
 }
 
 pub fun height() u64 { ret rows; }

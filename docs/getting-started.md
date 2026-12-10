@@ -33,6 +33,8 @@ In `less`, Space moves forward, `b` moves back, `/` searches, and `q` quits. In 
 
 Alt+F1 through Alt+F6 switch between enabled terminals. The default is six terminals. Arrow keys recall shell history; Tab completes names. Ctrl+C interrupts the foreground program, and Ctrl+Z stops it. See [shell job control](shell.md#job-control).
 
+Run `wiki` for a searchable topic list, or `wiki mpm` to read about a command offline. See [offline help](help.md) for navigation.
+
 Many commands accept `--help`, but some small utilities only print usage for invalid arguments. The [command reference](commands/index.md) provides syntax without having to experiment with a command.
 
 For administration from an administrator account, use `se COMMAND`, for example `se config list`. See [accounts](accounts.md).

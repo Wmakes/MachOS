@@ -25,6 +25,10 @@ tools = ["adduser", "usermod", "id", "whoami"]
 [package.editors]
 tools = ["edit", "less"]
 
+[package.wiki]
+tools = ["wiki"]
+trees = ["usr/share/wiki"]
+
 [package.installer]
 tools = ["install"]
 dependencies = ["coreutils", "diskutils", "accounts"]

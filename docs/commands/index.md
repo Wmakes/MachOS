@@ -90,4 +90,5 @@ Section 1 contains user commands; section 8 contains administration commands. Sh
 | [wget](wget.md) | 1 | wget fetches HTTP and verified HTTPS URLs, following at most five redirects. |
 | [which](which.md) | 1 | Find command names through PATH. |
 | [whoami](whoami.md) | 1 | Display the effective account name. |
+| [wiki](wiki.md) | 1 | Browse and search installed offline documentation. |
 | [xargs](xargs.md) | 1 | Run a command with words read from standard input. |

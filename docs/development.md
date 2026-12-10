@@ -16,7 +16,7 @@ tools/build.sh release
 tools/run.sh release
 ```
 
-`tools/build.sh` compiles the kernel, userland, and Machboot. `tools/run.sh` assembles or refreshes a development disk and boots it in QEMU. `tools/run.sh release --fresh` creates a fresh development disk, discarding changes made inside that image.
+`tools/build.sh` compiles the kernel, userland, and Machboot. Image assembly runs `tools/wiki.py` to compile the `docs/` pages into the preinstalled wiki package; edit the Markdown sources rather than generated files. `tools/run.sh` assembles or refreshes a development disk and boots it in QEMU. `tools/run.sh release --fresh` creates a fresh development disk, discarding changes made inside that image.
 
 The normal development image is `out/release/disk.img` for a release build, or `out/debug/disk.img` for a debug build. Component binaries also have their own output directories.
 

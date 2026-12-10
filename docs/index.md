@@ -4,6 +4,8 @@ These pages describe the current source tree. Features in development may differ
 
 ## Start here
 
+- [Offline help with wiki](help.md): browse, search, and follow documentation on the installed system.
+
 - [Getting started](getting-started.md): first login, terminals, files, and help.
 - [Installation](installation.md): live media, target disks, installation, and first installed boot.
 - [Configuration](configuration.md): every supported setting, its file, and when it applies.

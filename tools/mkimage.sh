@@ -53,6 +53,7 @@ ROOTFS="$OUT/rootfs"
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS/bin" "$ROOTFS/boot" "$ROOTFS/boot/efi"
 cp -r root/. "$ROOTFS/"
+python3 tools/wiki.py --output "$ROOTFS/usr/share/wiki"
 cp "$BIN/"* "$ROOTFS/bin/"
 cp "$KERNEL" "$ROOTFS/boot/kernel.elf"
 cp "$MACHBOOT" "$ROOTFS/boot/BOOTX64.EFI"
@@ -148,12 +149,12 @@ else
     if ! debugfs -R "stat /bin/update" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
         echo "rm /bin/update" >> "$CMDS"
     fi
-    for d in /etc/ssl /etc/ssl/certs; do
+    for d in /etc/ssl /etc/ssl/certs /usr /usr/share /usr/share/wiki; do
         if debugfs -R "stat $d" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
             echo "mkdir $d" >> "$CMDS"
         fi
     done
-    for d in bin boot etc/ssl/certs; do
+    for d in bin boot etc/ssl/certs usr/share/wiki; do
         for f in "$ROOTFS/$d"/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
@@ -163,7 +164,7 @@ else
         done
     done
     debugfs -w -f "$CMDS" "$ROOTIMG" >/dev/null 2>&1
-    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm -mindepth 1 | sed 's|^|/|')"
+    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm usr/share/wiki -mindepth 1 | sed 's|^|/|')"
     dd if="$ROOTIMG" of="$IMG" bs=512 seek="$ROOT_START" conv=notrunc 2>/dev/null
     rm -f "$ROOTIMG" "$CMDS"
 fi

@@ -49,6 +49,8 @@ rec Screen {
     params:    [32]u64;
     nparams:   u64;
     invalid:   u8; # discard overlong or overflowing CSI sequences
+    csi_private: u8;
+    cursor_hidden: u8;
     utf_code:  u32; # partially decoded UTF-8 codepoint
     utf_min:   u32; # shortest legal value for this sequence length
     utf_need:  u8;  # continuation bytes still required
@@ -189,11 +191,11 @@ fun cursor_cell() u64 {
 }
 
 fun hide() {
-    if (visible() != 0) { draw(cursor_cell()); }
+    if (visible() != 0 && s.cursor_hidden == 0) { draw(cursor_cell()); }
 }
 
 fun show() {
-    if (visible() == 0) { ret; }
+    if (visible() == 0 || s.cursor_hidden != 0) { ret; }
     val i: u64 = cursor_cell();
     val a: u64 = s.attrs[i];
     paint(i, (a << 32) | (a >> 32));
@@ -336,6 +338,16 @@ fun sgr_all() {
 }
 
 fun csi(final: u8) {
+    if (s.csi_private != 0) {
+        if (final == 104 || final == 108) { # DECSET / DECRST: ?25h/l
+            var i: u64 = 0;
+            for (i < s.nparams) {
+                if (s.params[i] == 25) { s.cursor_hidden = (final == 108)::u8; }
+                i = i + 1;
+            }
+        }
+        ret;
+    }
     if (final == 109) { # m
         sgr_all();
     }
@@ -431,6 +443,8 @@ pub fun init(f: *info.Framebuffer) u8 {
         s.esc       = 0;
         s.nparams   = 0;
         s.invalid   = 0;
+        s.csi_private = 0;
+        s.cursor_hidden = 0;
         s.utf_code  = 0;
         s.utf_min   = 0;
         s.utf_need  = 0;
@@ -567,6 +581,7 @@ fun put(c: u8) {
             s.nparams   = 0;
             s.params[0] = 0;
             s.invalid   = 0;
+            s.csi_private = 0;
         }
         or {
             s.esc = 0;
@@ -591,9 +606,11 @@ fun put(c: u8) {
             s.esc = 0;
             if (s.invalid == 0) { csi(c); }
         }
-        or (c != 63) { # tolerate '?' in private modes, give up on the rest
-            s.esc = 0;
+        or (c == 63) { # private prefix must precede every parameter
+            if (s.nparams == 0 && s.csi_private == 0) { s.csi_private = 1; }
+            or { s.invalid = 1; }
         }
+        or { s.esc = 0; }
         ret;
     }
     if (c == 27) {
