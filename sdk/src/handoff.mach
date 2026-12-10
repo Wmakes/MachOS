@@ -56,4 +56,6 @@ pub rec Handoff {
     boot_us:    u64;       # microseconds machboot spent (from its start to the jump), 0 if unknown
     entropy:    [64]u8;    # EFI_RNG_PROTOCOL seed, when firmware provides one
     entropy_len: u64;      # 0 or 64; appended compatibly to protocol version 1
+    request_magic: u64;    # bootrequest.MAGIC when a one-use request was consumed
+    request_mode: u64;     # bootrequest.RESCUE or VERBOSE; separate from editable cmdline
 }

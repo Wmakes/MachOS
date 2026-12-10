@@ -1,10 +1,10 @@
 # /boot/machboot.conf:
 #
 #   # comments start with #
-#   timeout 3            seconds the menu waits (0: boot at once)
+#   timeout 0            menu countdown in seconds (0: wait indefinitely)
 #   default 1            the entry it boots (1 is the first)
-#   menu hidden          no menu: boot the default at once (hold any key
-#                        while machboot starts to see it anyway)
+#   menu hidden          boot the default directly; hold Space to open the menu
+#   menu shown           always show the menu; any key stops its countdown
 #   dualboot no          do not look for other systems (Windows, Linux...)
 #
 #   entry MachOS
@@ -17,6 +17,8 @@
 #       efi /EFI/Microsoft/Boot/bootmgfw.efi
 #
 # MachOS's `machboot` command edits this file
+
+use request: sdk.bootrequest;
 
 pub val MAX: u64 = 16;
 
@@ -36,9 +38,9 @@ pub rec Entry {
 
 pub var entries: [16]Entry;
 pub var count: u64 = 0;
-pub var timeout: u64 = 3;
+pub var timeout: u64 = 0;
 pub var default: u64 = 0;   # 0-based
-pub var hidden: u8 = 0;
+pub var hidden: u8 = 1;
 pub var dualboot: u8 = 1;
 
 fun space(c: u8) u8 { ret (c == 32 || c == 9)::u8; }
@@ -141,6 +143,19 @@ pub fun parse(text: *u8, n: u64) {
         }
         i = e + 1;
     }
+    var kept: u64 = 0;
+    var selected: u64 = 0;
+    var old: u64 = 0;
+    for (old < count) {
+        if (request.retired(?entries[old].name[0], entries[old].name_len) == 0) {
+            if (old == default) { selected = kept; }
+            entries[kept] = entries[old];
+            kept = kept + 1;
+        }
+        old = old + 1;
+    }
+    count = kept;
+    default = selected;
     # an entry without a kernel boots the usual one
     var j: u64 = 0;
     for (j < count) {

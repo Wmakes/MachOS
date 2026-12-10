@@ -38,9 +38,9 @@ pub rec Runtime {
     set_wakeup: u64;
     set_virtual_map: u64;
     convert_pointer: u64;
-    get_variable: u64;
+    get_variable: fun(*u16, *Guid, *u32, *u64, *u8) u64;
     get_next_variable: u64;
-    set_variable: u64;
+    set_variable: fun(*u16, *Guid, u32, u64, *u8) u64;
     next_high_mono: u64;
     reset_system: fun(u64, u64, u64, u64) u64;
 }
@@ -176,7 +176,7 @@ pub rec File {
     revision: u64;
     open:     fun(*File, *u64, *u16, u64, u64) u64;
     close:    fun(*File) u64;
-    delete:   u64;
+    delete:   fun(*File) u64;
     read:     fun(*File, *u64, u64) u64;
     write:    u64;
     get_pos:  fun(*File, *u64) u64;
@@ -370,4 +370,36 @@ pub fun poll_key(k: *Key) u8 {
 
 pub fun wait_key(k: *Key) {
     for (poll_key(k) == 0) { stall(10000); }
+}
+
+# Ask firmware to enter its setup UI on the following restart, if advertised.
+pub fun firmware_setup() *u8 {
+    var global: Guid;
+    guid(?global, 0x8be4df61, 0x93ca, 0x11d2, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c);
+    var supported_name: [23]u16;
+    var indications_name: [14]u16;
+    val a: *u8 = "OsIndicationsSupported\0";
+    val b: *u8 = "OsIndications\0";
+    var i: u64 = 0;
+    for (a[i] != 0) { supported_name[i] = a[i]::u16; i = i + 1; }
+    i = 0;
+    for (b[i] != 0) { indications_name[i] = b[i]::u16; i = i + 1; }
+    var size: u64 = 8;
+    var attrs: u32 = 0;
+    var supported: u64 = 0;
+    if (failed(st.runtime.get_variable(?supported_name[0], ?global, ?attrs, ?size, (?supported)::*u8)) != 0 || size != 8 || (supported & 1) == 0) {
+        ret "UEFI firmware setup requests are not supported\0";
+    }
+    var indications: u64 = 0;
+    size = 8;
+    val got: u64 = st.runtime.get_variable(?indications_name[0], ?global, ?attrs, ?size, (?indications)::*u8);
+    if (got != SUCCESS && got != (ERR | 14)) { ret "cannot read UEFI OsIndications\0"; }
+    if (got == SUCCESS && size != 8) { ret "invalid UEFI OsIndications size\0"; }
+    indications = indications | 1;
+    if (failed(st.runtime.set_variable(?indications_name[0], ?global, 7, 8, (?indications)::*u8)) != 0) {
+        ret "cannot request UEFI firmware setup\0";
+    }
+    puts("machboot: entering UEFI firmware setup\n\0");
+    st.runtime.reset_system(0, 0, 0, 0);
+    ret "UEFI firmware did not restart\0";
 }

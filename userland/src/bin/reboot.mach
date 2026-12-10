@@ -1,14 +1,53 @@
-# reboot: shutdown -r
-
+# Reboot normally, or request a privileged one-time boot target on the ESP.
 use abi: sdk.abi;
 use sys: sdk.sys;
-use io:  sdk.io;
-use rt:  sdk.rt;
+use io: sdk.io;
+use rt: sdk.rt;
+use request: sdk.bootrequest;
+
+fun help() {
+    io.out("usage: reboot [--rescue | --verbose-boot | --uefi]\n\0");
+    io.out("  --rescue        boot once from RAM, with installed disks unmounted\n\0");
+    io.out("  --verbose-boot  show all kernel messages on the next boot\n\0");
+    io.out("  --uefi          enter firmware setup (if supported by the firmware)\n\0");
+    io.out("  -h, --help      show this help\n\0");
+    io.out("Rebooting requires root. One-time targets require a writable installed EFI partition.\n\0");
+}
 
 #[symbol("umain")]
 fun main(argc: u64, argv: **u8) u64 {
+    var mode: u64 = request.NORMAL;
+    if (argc == 2) {
+        val option: *u8 = argv[1];
+        if (io.streq(option, "-h\0") != 0 || io.streq(option, "--help\0") != 0) { help(); ret 0; }
+        if (io.streq(option, "--rescue\0") != 0) { mode = request.RESCUE; }
+        or (io.streq(option, "--verbose-boot\0") != 0) { mode = request.VERBOSE; }
+        or (io.streq(option, "--uefi\0") != 0) { mode = request.UEFI; }
+        or { help(); ret 2; }
+    } or (argc != 1) { help(); ret 2; }
+    if (sys.geteuid() != 0) { io.err("reboot: requires root\n\0"); ret 1; }
+    val path_len: u64 = io.len(request.PATH);
+    if (mode != request.NORMAL) {
+        val h: u64 = sys.open_mode(request.PATH, path_len, abi.O_WRITE | abi.O_CREATE | abi.O_TRUNC, 0o600);
+        if (abi.is_err(h) != 0) { io.fail("reboot\0", "cannot write the one-time EFI boot request\0", h); ret 1; }
+        val text: *u8 = request.encode(mode);
+        val written: u8 = io.write_all(h, text, io.len(text));
+        val closed: u64 = sys.close(h);
+        if (written == 0 || abi.is_err(closed) != 0) {
+            sys.remove(request.PATH, path_len);
+            io.err("reboot: cannot save the one-time EFI boot request\n\0");
+            ret 1;
+        }
+    } or { sys.remove(request.PATH, path_len); }
+    val synced: u64 = sys.sync();
+    if (abi.is_err(synced) != 0) {
+        sys.remove(request.PATH, path_len);
+        io.fail("reboot\0", "sync\0", synced);
+        ret 1;
+    }
+    val result: u64 = sys.reboot(abi.REBOOT_RESTART);
+    sys.remove(request.PATH, path_len);
     sys.sync();
-    val r: u64 = sys.reboot(abi.REBOOT_RESTART);
-    io.fail("reboot\0", nil, r);
+    io.fail("reboot\0", nil, result);
     ret 1;
 }

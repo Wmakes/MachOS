@@ -14,8 +14,9 @@ rm -rf "$T"
 mkdir -p "$T"
 cat > out/live.conf <<CONF
 # the live ISO's menu
-timeout 5
+timeout 0
 default 1
+menu hidden
 
 entry MachOS live
     help    runs from memory: nothing on the disks is touched
@@ -23,17 +24,6 @@ entry MachOS live
     initrd  /boot/initrd.tar
     cmdline live
 
-entry MachOS live (verbose)
-    help    every kernel message on the screen
-    kernel  /boot/kernel.elf
-    initrd  /boot/initrd.tar
-    cmdline live debug
-
-entry MachOS (rescue)
-    help    a root shell, the disks unmounted, to repair them
-    kernel  /boot/kernel.elf
-    initrd  /boot/initrd.tar
-    cmdline rescue
 CONF
 # the EFI boot image: big enough for everything, rounded up
 SIZE=$(( ( $(stat -c %s kernel/out/kernel/release/kernel.elf) + $(stat -c %s out/release/initrd.tar) + $(stat -c %s "$MACHBOOT") ) / 1048576 + 4 ))

@@ -6,6 +6,7 @@
 use efi:  machboot.efi;
 use disk: machboot.disk;
 use ext2: machboot.ext2;
+use request: sdk.bootrequest;
 
 # A9056588-C0B9-470F-AC01-A8528DCA9461 as stored on disk
 val ROOT_TYPE: [16]u8 = [16]u8{0x88, 0x65, 0x05, 0xa9, 0xb9, 0xc0, 0x0f, 0x47,
@@ -128,4 +129,27 @@ pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
     @addr = a;
     @len = size;
     ret 1;
+}
+
+# The request lives on the EFI volume, independently of the selected root.
+# EFI_FILE_PROTOCOL.Delete closes the file; a warning is not successful removal.
+pub fun take_boot_request() u64 {
+    if (esp() == 0) { ret 0; }
+    var name: [32]u16;
+    val path: *u8 = request.EFI_PATH;
+    var i: u64 = 0;
+    for (path[i] != 0) {
+        if (path[i] == 47) { name[i] = 92; } or { name[i] = path[i]::u16; }
+        i = i + 1;
+    }
+    val root_file: *efi.File = esp_root::*efi.File;
+    var handle: u64 = 0;
+    if (efi.failed(root_file.open(root_file, ?handle, ?name[0], 3, 0)) != 0) { ret 0; }
+    val file: *efi.File = handle::*efi.File;
+    var bytes: [64]u8;
+    var n: u64 = 64;
+    val read: u64 = file.read(file, ?n, (?bytes[0])::u64);
+    val removed: u64 = file.delete(file);
+    if (read != efi.SUCCESS || removed != efi.SUCCESS || n >= 64) { ret 0; }
+    ret request.decode(?bytes[0], n);
 }

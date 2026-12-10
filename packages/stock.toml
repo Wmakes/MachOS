@@ -1,5 +1,5 @@
 [package.machos-base]
-version = "0.9.5"
+version = "0.9.6"
 protected = true
 licenses = true
 tools = ["init", "login", "sh", "se", "su", "passwd", "mpm", "wget"]
@@ -25,12 +25,16 @@ tools = ["adduser", "usermod", "id", "whoami"]
 [package.editors]
 tools = ["edit", "less"]
 
+[package.wiki]
+tools = ["wiki"]
+trees = ["usr/share/wiki"]
+
 [package.installer]
 tools = ["install"]
 dependencies = ["coreutils", "diskutils", "accounts"]
 
 [package.machos-kernel]
-version = "0.9.5"
+version = "0.9.6"
 protected = true
 tools = []
 boot = ["/boot/kernel.elf", "/boot/initrd.tar"]

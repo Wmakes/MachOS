@@ -45,4 +45,5 @@ pub rec BootInfo {
     loader:     [32]u8;   # the boot loader's name and version
     entropy:    [64]u8;   # seed copied from firmware by the boot loader
     entropy_len: u64;
+    request_mode: u64;
 }

@@ -6,6 +6,9 @@ use efi:   machboot.efi;
 use files: machboot.files;
 use conf:  machboot.conf;
 use ho:    sdk.handoff;
+use request: sdk.bootrequest;
+
+pub var request_mode: u64 = request.NORMAL;
 
 val P: u64 = 1;
 val W: u64 = 2;
@@ -290,6 +293,10 @@ pub fun boot(e: *conf.Entry) u8 {
     h.magic = ho.MAGIC;
     h.version = ho.VERSION;
     h.hhdm = ho.HHDM;
+    if (request_mode == request.RESCUE || request_mode == request.VERBOSE) {
+        h.request_magic = request.MAGIC;
+        h.request_mode = request_mode;
+    }
     # "machboot VERSION" ([project].version in mach.toml)
     copy_str((?h.loader[0])::u64, "machboot \0", 9);
     val ver: *u8 = $project.version;

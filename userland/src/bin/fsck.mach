@@ -6,7 +6,7 @@
 #   4  block and inode bitmaps against what is really in use
 #   5  free counts in the group descriptors and the superblock
 # a mounted filesystem can be checked (it is synced first) but not repaired:
-# boot "MachOS (rescue)" to repair the root. exit 0 clean, 1 errors fixed,
+# use reboot --rescue or a live ISO to repair the root. exit 0 clean, 1 errors fixed,
 # 4 errors left
 
 use abi: sdk.abi;
@@ -518,7 +518,7 @@ fun main(argc: u64, argv: **u8) u64 {
         if (bd.pread(disk, 0, ?probe[0], 512) == 0 || bd.pwrite(disk, 0, ?probe[0], 512) == 0) {
             io.emsg("fsck: \0");
             io.err(path);
-            io.emsg(" is mounted; unmount it (for the root: boot MachOS (rescue))\n\0");
+            io.emsg(" is mounted; unmount it (for the root: use reboot --rescue or a live ISO)\n\0");
             ret 8;
         }
     }

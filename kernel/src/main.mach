@@ -41,6 +41,7 @@ use xhci:   machos.dev.xhci;
 use dsk:    machos.dev.disk;
 use smp:    machos.arch.x86_64.smp;
 use random: machos.kern.random;
+use request: sdk.bootrequest;
 
 var boot: info.BootInfo;
 # the boot stack, in the kernel image so it stays mapped once machboot's
@@ -482,6 +483,7 @@ fun console_level_from_cmdline() {
     if (cmdline_has("debug\0", 5) != nil) { kprint.set_console_level(kprint.DEBUG); }
     val l: *u8 = cmdline_has("loglevel=\0", 9);
     if (l != nil && l[0] >= 48 && l[0] <= 55) { kprint.set_console_level((l[0] - 48)::u64); }
+    if (boot.request_mode == request.VERBOSE) { kprint.set_console_level(kprint.DEBUG); }
 }
 
 fun kind_name(k: u8) *u8 {
@@ -565,26 +567,23 @@ fun cpu_report() {
 }
 
 fun rescue() u8 {
-    val c: *u8 = boot.cmdline;
-    if (c == nil) { ret 0; }
-    var i: u64 = 0;
-    for (c[i] != 0) {
-        if (mem.equal(?c[i], "rescue\0", 6) != 0) { ret 1; }
-        i = i + 1;
-    }
-    ret 0;
+    ret (boot.request_mode == request.RESCUE)::u8;
 }
 
 fun mount_root() {
     var b: *parts.Bdev = parts.find_root(?boot.root_guid[0]);
+    var installed: u8 = 0;
+    var gi: u64 = 0;
+    for (gi < 16) { installed = installed | boot.root_guid[gi]; gi = gi + 1; }
     if (rescue() != 0) {
         kprint.puts("rescue mode: running from memory, the disks stay unmounted\n\0");
         b = nil;
-    } or (cmdline_has("live\0", 4) != nil) {
+    } or (installed == 0 && cmdline_has("live\0", 4) != nil) {
         kprint.info("root\0");
         kprint.puts("live system: running from memory, the disks stay unmounted\n\0");
         b = nil;
     }
+    if (installed != 0 && rescue() == 0 && b == nil) { kprint.panic("installed root partition is unavailable\0"); }
     if (b != nil) {
         val err: *u8 = mount.mount_root(b);
         if (err == nil) { root_disk = b.disk; }
@@ -598,13 +597,14 @@ fun mount_root() {
             kprint.putc(10);
             if (mount.root_was_clean() == 0) {
                 kprint.puts("root: \x1b[1;33mnot shut down cleanly last time\x1b[0m; to check it, boot\n\0");
-                kprint.puts("      'MachOS (rescue)' and run fsck -y on it\n\0");
+                kprint.puts("      a live ISO or use reboot --rescue, then run fsck -y on it\n\0");
             }
             ret;
         }
         kprint.puts(": \0");
         kprint.puts(err);
         kprint.putc(10);
+        if (installed != 0) { kprint.panic("cannot mount installed root; use a live ISO for repair\0"); }
     }
     if (vfs.init_ram() == 0) { kprint.panic("vfs: out of memory\0"); }
     if (boot.initrd == 0) { kprint.panic("no root partition and no initrd\0"); }

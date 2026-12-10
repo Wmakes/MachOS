@@ -67,48 +67,6 @@ pub fun plan(kernel: *pkg.Package, boot: *pkg.Package, target: *u8) u8 {
     val loader: *pkg.File = file(boot, "/boot/BOOTX64.EFI");
     if (image == nil || rescue == nil || loader == nil)                                                                                                                                                                                     { ret fail("system upgrade is missing a boot artifact"); }
     if (image.size < 64 || image.data[0] != 0x7F || image.data[1] != 69 || image.data[2] != 76 || image.data[3] != 70 || loader.size < 512 || loader.data[0] != 77 || loader.data[1] != 90 || rescue.size < 1024 || rescue.size % 512 != 0) { ret fail("system upgrade contains an invalid boot artifact"); }
-    if (keep("/boot/kernel.elf", "/boot/kernel.old.elf", 134217728) == 0 || keep("/boot/initrd.tar", "/boot/initrd.old.tar", 134217728) == 0)                                                                                               { ret 0; }
-    var config: fs.Blob;
-    if (fs.read("/boot/machboot.conf", 16384, ?config) == 0) { ret 0; }
-    val marker:     *u8 = "entry MachOS (previous)";
-    val marker_len: u64 = io.len(marker);
-    val entry:      *u8 = "\nentry MachOS (previous)\n    kernel /boot/kernel.old.elf\n    initrd /boot/initrd.old.tar\n    cmdline rescue\n";
-    val n:          u64 = io.len(entry);
-    val data:       *u8 = os.allocate((config.len + n)::usize)::*u8;
-    if (data == nil) { ret 0; }
-    var at:       u64 = 0;
-    var used:     u64 = 0;
-    var replaced: u8  = 0;
-    var skip:     u8  = 0;
-    for (at < config.len) {
-        var end: u64 = at;
-        for (end < config.len && config.data[end] != 10) { end = end + 1; }
-        val length: u64 = end - at;
-        if (length >= 6 && io.eq(?config.data[at], 6, "entry ", 6) != 0) {
-            skip = 0;
-            var trimmed: u64 = length;
-            if (trimmed > 0 && config.data[at + trimmed - 1] == 13) { trimmed = trimmed - 1; }
-            if (trimmed == marker_len && io.eq(?config.data[at], trimmed, marker, marker_len) != 0) {
-                skip = 1;
-                if (replaced == 0) {
-                    io.copy(?data[used], entry, n);
-                    used     = used + n;
-                    replaced = 1;
-                }
-            }
-        }
-        if (end < config.len) { end = end + 1; }
-        if (skip == 0) {
-            io.copy(?data[used], ?config.data[at], end - at);
-            used = used + end - at;
-        }
-        at = end;
-    }
-    if (replaced == 0) {
-        io.copy(?data[used], entry, n);
-        used = used + n;
-    }
-    if (tx.add("/boot/machboot.conf", data, used, 0o644, 0) == 0) { ret 0; }
     ret 1;
 }
 

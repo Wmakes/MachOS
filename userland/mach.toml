@@ -724,6 +724,14 @@ targets = ["machos"]
 link = []
 need = []
 
+[artifact.wiki]
+kind = "bin"
+entry = "bin/wiki.mach"
+out = "{project.work}/bin/wiki"
+targets = ["machos"]
+link = []
+need = []
+
 [artifact.xargs]
 kind = "bin"
 entry = "bin/xargs.mach"
