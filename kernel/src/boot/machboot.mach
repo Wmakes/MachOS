@@ -3,6 +3,7 @@
 
 use info: machos.boot.info;
 use ho:   sdk.handoff;
+use request: sdk.bootrequest;
 
 # fill `bi` from the Handoff at physical address `h_pa` (still reachable
 # one-to-one on machboot's page tables); an error message, or nil
@@ -13,6 +14,8 @@ pub fun collect(h_pa: u64, bi: *info.BootInfo) *u8 {
     if (h.version != ho.VERSION) { ret "boot: machboot speaks another protocol version\0"; }
     val hh: u64 = h.hhdm;
     bi.hhdm = hh;
+    bi.request_mode = request.NORMAL;
+    if (h.request_magic == request.MAGIC && (h.request_mode == request.RESCUE || h.request_mode == request.VERBOSE)) { bi.request_mode = h.request_mode; }
     bi.rsdp = h.rsdp;
     bi.kphys = h.kphys;
     bi.kvirt = h.kvirt;

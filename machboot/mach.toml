@@ -1,7 +1,7 @@
 # machboot: the MachOS boot loader, built directly as a UEFI application.
 [project]
 id = "machboot"
-version = "0.9.5"
+version = "0.9.6"
 mach = "^7"
 src  = "src"
 work = "out/{target.name}/{profile.name}"

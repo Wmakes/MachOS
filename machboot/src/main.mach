@@ -4,9 +4,10 @@
 #   up/down choose   enter boot   e edit the command line
 #   r restart        p power off  (any key stops the countdown)
 # it also offers the other systems it finds on EFI partitions (Windows,
-# Linux loaders...). with `menu hidden` it boots the default straight away
-# unless a key is held while it starts
+# Linux loaders...). By default it boots straight into the selected system;
+# hold Space during startup to open the menu. `menu shown` always opens it.
 
+use request: sdk.bootrequest;
 use efi:   machboot.efi;
 use files: machboot.files;
 use conf:  machboot.conf;
@@ -128,9 +129,10 @@ fun run(e: *conf.Entry) {
 }
 
 # the menu; never returns (it boots, restarts or powers off)
-fun menu() {
+fun menu(paused: u8) {
     var left: u64 = conf.timeout;
-    var counting: u8 = 1;
+    var counting: u8 = (paused == 0 && conf.timeout > 0)::u8;
+    if (counting == 0) { left = 0xFFFFFFFFFFFFFFFF; }
     var ticks: u64 = 0;
     draw(left);
     for {
@@ -182,18 +184,43 @@ fun efi_main(image: u64, table: *efi.SystemTable) u64 {
     }
     if (conf.dualboot != 0) { chain.detect(); }
     chosen = conf.default;
-    if (conf.timeout == 0 || conf.hidden != 0) {
-        # straight away, unless a key is down (looked at for a moment)
-        var k: efi.Key;
-        var held: u8 = 0;
-        var t: u64 = 0;
-        for (t < 30 && held == 0) {
-            held = efi.poll_key(?k);
-            efi.stall(10000);
-            t = t + 1;
+    val next: u64 = files.take_boot_request();
+    if (next == request.UEFI) { msg = efi.firmware_setup(); }
+    if (next == request.RESCUE || next == request.VERBOSE) {
+        var target: u64 = chosen;
+        if (conf.entries[target].chain != 0) {
+            target = 0;
+            for (target < conf.count && conf.entries[target].chain != 0) { target = target + 1; }
         }
-        if (held == 0) { run(?conf.entries[chosen]); }
+        if (target < conf.count) {
+            val entry: *conf.Entry = ?conf.entries[target];
+            boot.request_mode = next;
+            run(entry);
+            boot.request_mode = request.NORMAL;
+        }
     }
-    menu();
+    if (msg != nil) { efi.puts(msg); efi.puts("\n\0"); }
+
+    # Space is the only startup key that opens a hidden menu. Keep the
+    # countdown paused whenever the user explicitly requests the menu.
+    var k: efi.Key;
+    var held: u8 = 0;
+    var t: u64 = 0;
+    for (t < 50 && held == 0) {
+        if (efi.poll_key(?k) != 0 && k.ch == 32) { held = 1; }
+        efi.stall(10000);
+        t = t + 1;
+    }
+    if (conf.hidden != 0 && held == 0) {
+        run(?conf.entries[chosen]);
+        # A failed default boot still needs an explicit Space to open the menu.
+        efi.puts(msg);
+        efi.puts("\nHold Space to open the boot menu.\n\0");
+        for (held == 0) {
+            efi.wait_key(?k);
+            if (k.ch == 32) { held = 1; }
+        }
+    }
+    menu(held);
     ret 0;
 }

@@ -1,0 +1,40 @@
+# One-use boot requests. Only a privileged reboot command writes the ESP file;
+# machboot must successfully delete it before honoring it.
+pub val MAGIC: u64 = 0x315145525443414D;
+pub val NORMAL: u64 = 0;
+pub val RESCUE: u64 = 1;
+pub val VERBOSE: u64 = 2;
+pub val UEFI: u64 = 3;
+pub val PATH: *u8 = "/boot/efi/EFI/BOOT/MACHNEXT\0";
+pub val EFI_PATH: *u8 = "/EFI/BOOT/MACHNEXT\0";
+
+pub fun equal(p: *u8, n: u64, text: *u8) u8 {
+    var i: u64 = 0;
+    for (text[i] != 0) {
+        if (i >= n || p[i] != text[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret (i == n)::u8;
+}
+
+pub fun encode(mode: u64) *u8 {
+    if (mode == RESCUE) { ret "machboot-next 1 rescue\n\0"; }
+    if (mode == VERBOSE) { ret "machboot-next 1 verbose\n\0"; }
+    if (mode == UEFI) { ret "machboot-next 1 uefi\n\0"; }
+    ret "\0";
+}
+
+pub fun decode(p: *u8, n: u64) u64 {
+    if (equal(p, n, encode(RESCUE)) != 0) { ret RESCUE; }
+    if (equal(p, n, encode(VERBOSE)) != 0) { ret VERBOSE; }
+    if (equal(p, n, encode(UEFI)) != 0) { ret UEFI; }
+    ret NORMAL;
+}
+
+# Retire the built-in recovery/verbose menu shortcuts from older configs.
+pub fun retired(name: *u8, n: u64) u8 {
+    ret (equal(name, n, "MachOS (rescue)\0") != 0 ||
+         equal(name, n, "MachOS (verbose)\0") != 0 ||
+         equal(name, n, "MachOS (previous)\0") != 0 ||
+         equal(name, n, "MachOS live (verbose)\0") != 0)::u8;
+}

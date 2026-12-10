@@ -464,7 +464,7 @@ fun install_selected() u8 {
         }
         i = i + 1;
     }
-    # Persist a bootable previous-system entry before changing executable files.
+    # Validate the boot artifacts before changing executable files.
     if (system_mode != 0) {
         val kernel: i64 = find_selected("machos-kernel");
         val boot:   i64 = find_selected("machos-boot");

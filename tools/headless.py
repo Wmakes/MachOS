@@ -19,6 +19,7 @@ steps run in order:
                  <x 900> holds x down for 900 ms
   mon:COMMAND    a QEMU monitor command (device_add, device_del, ...)
   sleep:SECONDS  pause
+  absent:REGEX   fail if the serial log contains a match
   shutdown:      wait for QEMU to report guest shutdown
   shot:PATH      save a PNG screenshot of the framebuffer
 
@@ -91,10 +92,11 @@ def main():
     ap.add_argument("-p", "--profile", default="debug")
     ap.add_argument("-t", "--timeout", type=float, default=20.0)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--allow-reboot", action="store_true", help="let the guest restart during this session")
     ap.add_argument("--fsck", action="store_true")
     ap.add_argument("--disk2", help="attach this raw image as a second disk")
     ap.add_argument("--boot", help="boot this image as it is instead of building one")
-    ap.add_argument("--rescue", action="store_true", help="boot the rescue entry")
+    ap.add_argument("--rescue", action="store_true", help="request one boot from RAM with disks unmounted")
     ap.add_argument("--nvme", action="store_true", help="attach the boot disk as NVMe instead of SATA")
     ap.add_argument("--nic", choices=("virtio", "virtio-modern"),
                     help="replace QEMU's default NIC with a Virtio network device")
@@ -135,7 +137,7 @@ def main():
         "-chardev", f"socket,id=s0,path={ser},server=on,wait=off",
         "-serial", "chardev:s0",
         "-monitor", f"unix:{mon},server,nowait",
-        "-no-reboot", "-no-shutdown"])
+        *([] if a.allow_reboot else ["-no-reboot"]), "-no-shutdown"])
 
     log = bytearray()
     lock = threading.Lock()
@@ -221,6 +223,11 @@ def main():
                     time.sleep(0.05)
                 if status:
                     break
+            elif kind == "absent":
+                with lock:
+                    found = re.search(arg.encode(), log)
+                if found:
+                    raise RuntimeError("unexpected guest output: " + arg)
             elif kind == "shutdown":
                 end = time.time() + a.timeout
                 while "shutdown" not in monitor("info status"):

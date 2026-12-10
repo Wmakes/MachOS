@@ -1,9 +1,9 @@
 # machboot: the boot loader's settings, in /boot/machboot.conf
 #   machboot                          the menu: timeout, default, entries
 #   machboot default N                boot entry N unless another is picked
-#   machboot timeout SECONDS          how long the menu waits (0: no menu)
-#   machboot hide | show              no menu at all: boot the default at once
-#                                     (hold a key while it starts to see it)
+#   machboot timeout SECONDS          menu countdown (0: wait indefinitely)
+#   machboot hide | show              hide the menu or always show it
+#                                     (hold Space at startup to open a hidden menu)
 #   machboot dualboot on | off        offer other systems found on EFI partitions
 #   machboot cmdline N [TEXT...]      entry N's kernel command line
 #   machboot add NAME [KERNEL [INITRD [CMDLINE...]]]   a new entry
@@ -17,6 +17,7 @@
 #                                     only machboot on it (it is erased)
 # entries count from 1. changing anything needs root
 
+use request: sdk.bootrequest;
 use abi: sdk.abi;
 use sys: sdk.sys;
 use io:  sdk.io;
@@ -42,9 +43,9 @@ rec Entry {
 
 var entries: [16]Entry;
 var count: u64 = 0;
-var timeout: u64 = 3;
+var timeout: u64 = 0;
 var default: u64 = 1;
-var hidden: u8 = 0;
+var hidden: u8 = 1;
 var dualboot: u8 = 1;
 var text: [16384]u8;
 
@@ -122,6 +123,19 @@ fun load() u8 {
         }
         i = e + 1;
     }
+    var kept: u64 = 0;
+    var selected: u64 = 1;
+    var old: u64 = 0;
+    for (old < count) {
+        if (request.retired(?entries[old].name[0], entries[old].nlen) == 0) {
+            if (old + 1 == default) { selected = kept + 1; }
+            entries[kept] = entries[old];
+            kept = kept + 1;
+        }
+        old = old + 1;
+    }
+    count = kept;
+    default = selected;
     ret 1;
 }
 
@@ -147,6 +161,7 @@ fun save() u64 {
     put_num(h, default);
     put(h, "\n\0");
     if (hidden != 0) { put(h, "menu hidden\n\0"); }
+    or { put(h, "menu shown\n\0"); }
     if (dualboot == 0) { put(h, "dualboot no\n\0"); }
     var i: u64 = 0;
     for (i < count) {
@@ -183,12 +198,12 @@ fun save() u64 {
 fun list() u64 {
     io.msg("\x1b[95mmachboot\x1b[0m  \0");
     io.out(PATH);
-    io.msg("\n  menu waits \0");
+    io.msg("\n  menu timeout \0");
     io.dec(timeout);
-    io.msg(" s, boots entry \0");
+    io.msg(" s (0: no countdown), default entry \0");
     io.dec(default);
     io.msg(" unless another is picked\n\0");
-    if (hidden != 0) { io.msg("  the menu is hidden: hold a key while the machine starts to see it\n\0"); }
+    if (hidden != 0) { io.msg("  the menu is hidden: hold Space while the machine starts to see it\n\0"); }
     if (dualboot != 0) { io.msg("  other systems on EFI partitions are offered too\n\0"); }
     io.putc(10);
     var i: u64 = 0;

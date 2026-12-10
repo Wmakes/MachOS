@@ -6,9 +6,9 @@
 #        partition 2 = MachOS root (ext2, 4 KiB blocks: root/ plus /bin)
 # an existing disk is updated in place (EFI files replaced, /bin and /boot
 # refreshed) so files created inside MachOS survive rebuilds; --fresh starts
-# over. the initrd on the EFI partition is the root used when no disk is found
+# over. the initrd in /boot provides the RAM root for one-time rescue boots
 # usage: tools/mkimage.sh [debug|release] [--fresh] [--rescue]   prints the image path
-#   --rescue  make "MachOS (rescue)" the entry machboot boots
+#   --rescue  request one boot from RAM with disks unmounted
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -56,9 +56,6 @@ cp -r root/. "$ROOTFS/"
 cp "$BIN/"* "$ROOTFS/bin/"
 cp "$KERNEL" "$ROOTFS/boot/kernel.elf"
 cp "$MACHBOOT" "$ROOTFS/boot/BOOTX64.EFI"
-if [ "$RESCUE" = 1 ]; then
-    sed 's/^default 1/default 2/' root/boot/machboot.conf > "$ROOTFS/boot/machboot.conf"
-fi
 # modes as MachOS should see them (tar and mke2fs -d keep them)
 mkdir -p "$ROOTFS/root" "$ROOTFS/home"
 chmod 0755 "$ROOTFS" "$ROOTFS/bin" "$ROOTFS/boot" "$ROOTFS/etc" "$ROOTFS/home"
@@ -74,7 +71,7 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' kernel/mach.toml | head -1)
 python3 tools/mpm.py stock --root "$ROOTFS" --version "$VERSION" --output "$OUT/packages"
 tar --format=ustar --owner=0 --group=0 -cf "$OUT/initrd.tar" -C "$ROOTFS" .
 # the disk root also carries the initrd, for `install` to give new disks a
-# rescue entry (the initrd itself cannot contain itself)
+# RAM root (the initrd itself cannot contain itself)
 cp "$OUT/initrd.tar" "$ROOTFS/boot/initrd.tar"
 # The rescue snapshot cannot contain its own digest. Final disk records and
 # package archives also own the completed initrd; the live snapshot owns kernel only.
@@ -102,7 +99,6 @@ ROOTIMG="$OUT/root.img"
 if [ "$FRESH" = 1 ] || [ ! -f "$IMG" ] || ! sgdisk -p "$IMG" 2>/dev/null | grep -q 'MachOS root' \
    || ! sgdisk -i 2 "$IMG" 2>/dev/null | grep -q "First sector: $ROOT_START "; then
     rm -f "$IMG" "$ROOTIMG"
-    if [ "$RESCUE" = 1 ]; then touch "$OUT/rescue-conf"; else rm -f "$OUT/rescue-conf"; fi
     dd if=/dev/zero of="$IMG" bs=1M count="$DISK_MB" 2>/dev/null
     sgdisk -n "1:$ESP_START:+$((ESP_SECTORS / 2048))M" -t 1:ef00 -c 1:"EFI system" \
            -n "2:$ROOT_START:+${ROOT_MB}M" -t "2:$ROOT_TYPE" -c 2:"MachOS root" "$IMG" >/dev/null
@@ -161,16 +157,13 @@ else
         for f in "$ROOTFS/$d"/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
-            if [ "$d/$n" = boot/machboot.conf ] && [ "$KEEP_CONF" = 1 ] && [ "$RESCUE" = 0 ] \
-               && [ ! -f "$OUT/rescue-conf" ]; then continue; fi
+            if [ "$d/$n" = boot/machboot.conf ] && [ "$KEEP_CONF" = 1 ]; then continue; fi
             echo "rm /$d/$n" >> "$CMDS"
             echo "write $f /$d/$n" >> "$CMDS"
         done
     done
     debugfs -w -f "$CMDS" "$ROOTIMG" >/dev/null 2>&1
     owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm -mindepth 1 | sed 's|^|/|')"
-    # a rescue build's config is undone by the next normal one
-    if [ "$RESCUE" = 1 ]; then touch "$OUT/rescue-conf"; else rm -f "$OUT/rescue-conf"; fi
     dd if="$ROOTIMG" of="$IMG" bs=512 seek="$ROOT_START" conv=notrunc 2>/dev/null
     rm -f "$ROOTIMG" "$CMDS"
 fi
@@ -182,6 +175,11 @@ dd if=/dev/zero of="$ESP" bs=512 count="$ESP_SECTORS" 2>/dev/null
 mformat -i "$ESP" -F -c 1 ::
 mmd   -i "$ESP" ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP" "$MACHBOOT" ::/EFI/BOOT/BOOTX64.EFI
+if [ "$RESCUE" = 1 ]; then
+    printf 'machboot-next 1 rescue\n' > "$OUT/boot-request"
+    mcopy -i "$ESP" "$OUT/boot-request" ::/EFI/BOOT/MACHNEXT
+    rm -f "$OUT/boot-request"
+fi
 dd if="$ESP" of="$IMG" bs=512 seek="$ESP_START" conv=notrunc 2>/dev/null
 rm -f "$ESP"
 echo "$IMG"
