@@ -25,13 +25,13 @@ def main():
         parser.error('this port currently supports static x86_64 executables only')
     # Applications have a hosted libc, including C++'s special main linkage.
     # Startup objects and libraries are still supplied explicitly below.
-    command = [compiler, '-fhosted', '-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__',
+    command = [compiler, '-fhosted', '-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__linux', '-Ulinux', '-U__gnu_linux__',
                '-nostdinc']
     if args.cxx:
         command += ['-nostdinc++', '-isystem', str(root / 'usr/include/c++/v1')]
     command += ['-isystem', str(root / 'usr/include'), '-isystem', resources]
     if not any(arg in rest for arg in ('-c', '-S', '-E', '-fsyntax-only', '--version', '-dumpmachine')):
-        command += ['-nostdlib', '-static', '-no-pie', '-Wl,--eh-frame-hdr', str(root / 'usr/lib/crt1.o')]
+        command += ['-nostdlib', '-static', '-no-pie', '-Wl,--eh-frame-hdr', '-Wl,-u,main', str(root / 'usr/lib/crt1.o')]
         command += rest + ['-L' + str(root / 'usr/lib'), '-Wl,--start-group']
         if args.cxx:
             command += ['-lc++', '-lc++abi', '-lunwind']

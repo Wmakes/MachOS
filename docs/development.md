@@ -48,6 +48,10 @@ Named tests run focused scenarios; no names selects the full suite. The runner b
 
 Logs and JSON results are saved under `out/headless/`. Test disks are separate from the interactive development disk. Tests that install or repair filesystems use disposable images.
 
+The optional [upstream POSIX suite](posix-testing.md) cross-builds C interface
+checks and runs them in a guest through `tools/posix.py`. It has its own
+reports and configurable limits.
+
 Documentation-only changes need checks for links, formatting, and command accuracy rather than a full OS test run.
 
 ## Debugging tools

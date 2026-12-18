@@ -13,9 +13,11 @@ Set `CC` and `CXX` to matching compiler versions (CI uses `clang-19` and
 The first build downloads immutable revisions from `sources.toml`. Subsequent
 builds reuse the sources under `out/libc/sources`.
 
-The build applies `mlibc-optional-recvfrom.patch` to the pinned source so that
-Clang 19 accepts an unavailable optional syscall hook. The existing `recvmsg`
-fallback remains in use when the direct `recvfrom` hook is absent.
+The build applies `mlibc-posix-compat.patch` for missing POSIX declarations,
+clock and thread integration, and the limits supported by the native adapters.
+`mlibc-optional-recvfrom.patch` lets Clang accept an unavailable optional socket
+hook. These patches and the sysdeps overlay are the maintained sources; files
+under `out/` are disposable build products.
 
 From the repository root:
 
@@ -33,8 +35,9 @@ the C++ runtime libraries. The generated `gcc`/`g++` aliases behave like the
 `cc`/`c++` wrappers. They are host tools and refer to their checkout's absolute
 paths; rebuild them after moving the checkout.
 
-Use the kernel built from this checkout. Previously released kernels do not
-provide the new 32-bit futex calls required by this port.
+Use the kernel built from this checkout. The pthread, signal, message-queue,
+scheduler and timer adapters need the matching native syscall implementations;
+previously released kernels do not provide this development ABI.
 
 Copy a resulting executable to a disposable development image with
 `tools/put.sh hello /bin/hello IMAGE`, then run it in MachOS's shell. The libc
@@ -115,18 +118,27 @@ This is a working initial port, not full POSIX compatibility:
 
 - Static ET_EXEC executables only. Shared libraries, PIE, dlopen/dlsym and
   dynamic loading are not supported by this toolchain milestone.
-- Only the initial thread is supported through mlibc. Thread creation/join,
-  cancellation and complete signal APIs still need native sysdeps. The
-  initial thread's TLS and uncontended pthread-backed runtime locks work;
-  this is not a claim that std::thread works.
+- Native pthread creation, per-thread TLS, exit, join, mutexes and condition
+  variables work in focused guest tests. Scheduling, signal-mask and affinity
+  attributes are applied before a new thread runs. Joined and detached thread
+  resources are reclaimed, and deferred cancellation is supported. Priority
+  inheritance and protection mutex protocols still need work.
 - Mach std and mlibc currently have separate process runtimes/TLS contracts;
   mixing both runtimes in one executable is outside this milestone.
-- Networking, directory iteration, full termios, polling, relative-dirfd
-  operations, truncate/fsync and other unported sysdeps remain unavailable.
+- Connected local stream and datagram socket pairs support read/write,
+  nonblocking descriptors, shutdown and descriptor inheritance. General socket
+  adapters, directory iteration, full termios, polling and relative-dirfd
+  operations remain incomplete. Native
+  fsync/fdatasync flush the block cache; O_SYNC/O_DSYNC writes use the same
+  stronger flush. These operations do not yet supply per-file writeback.
   Supported fcntl operations are intentionally limited. Unsupported features
   return ENOSYS/ENOTSUP or the upstream library's documented failure behavior.
-- File mappings retain MachOS's private-copy behavior. No shared writable file
-  mapping or process-shared POSIX synchronization is provided.
+- RAM-backed files support shared writable mappings, sparse growth and
+  truncation, including invalidation of mappings past the new end of file.
+  Shared mappings of disk files and nonzero disk-file resizing still need
+  implementation. Anonymous MAP_SHARED mappings retain physical sharing
+  across fork. Shared futexes, named semaphores and unnamed process-shared
+  semaphores are supported.
 - stat timestamps/allocated-block counts are limited by the native record.
   unlink/rmdir type checking uses a separate stat because native REMOVE has
   one operation for both; it does not supply atomic POSIX type checking under
@@ -136,7 +148,34 @@ This is a working initial port, not full POSIX compatibility:
   function works. Host-side native compilers and arbitrary third-party
   packages are separate milestones.
 
-Next: implement thread creation/exit/join with resource cleanup, signal and
-remaining POSIX adapters, then add a reproducible real-package port and test
-it through the compiler wrappers. Dynamic linking and native compiler hosting
-can follow once that source-compatibility surface is dependable.
+The development adapters also provide named priority message queues, signal
+handlers/masks/waits and realtime queuing, alternate signal stacks, interval
+and POSIX timers, CPU clocks, GNU message catalogues, DATEMSK parsing, and a
+bounded asynchronous file-I/O pool with request priority ordering. Native
+scheduling supports FIFO, round robin and sporadic servers. Process-scope
+threads share a kernel scheduling context with a separate local priority
+queue. Sporadic server execution is accounted using the monotonic clock and
+budgets are enforced at scheduling and timer interrupt boundaries (the timer
+interval is 10 ms). For non-sporadic policies, `sched_getparam` supplies a
+default sporadic period, budget and low priority that applications can
+replace before choosing `SCHED_SPORADIC`. RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_DATA and RLIMIT_MEMLOCK
+are enforced, and memory locking covers mapped RAM regions. Focused guest
+checks exercise these paths on one and two CPUs.
+
+The priority mutex protocols, disk-backed shared mappings and some resource
+limits and error cases remain areas of work.
+
+## Upstream POSIX suite
+
+See [the POSIX testing guide](../docs/posix-testing.md) for the pinned Open
+POSIX suite, cross-build commands, individual interface reruns and result
+interpretation. Building every check and executing every runnable test are
+separate results. Runtime failures and unresolved prerequisites are retained
+in the report rather than converted to skips or successful stubs.
+
+Next: use those runtime failures to complete resource management, shared
+memory and the remaining thread/signal semantics. Dynamic linking and native
+compiler hosting are separate milestones.
+
+For direct stock GCC/Clang commands and the CMake configuration, see
+[native C and C++ applications](COMPILING.md).

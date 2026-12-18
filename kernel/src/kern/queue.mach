@@ -8,6 +8,8 @@
 # a registration keeps the fd and the handle it named; when the fd no longer
 # names that handle (it was closed, or reused) the registration is dropped
 
+use mqueue: machos.kern.mqueue;
+use local: machos.kern.local_socket;
 use abi:    sdk.abi;
 use file:   machos.fs.file;
 use vfs:    machos.fs.vfs;
@@ -45,7 +47,15 @@ pub fun create() *Queue {
 }
 
 # what handle h is ready for now (abi.EV_*)
-fun readiness(h: *file.Handle) u64 {
+pub fun readiness(h: *file.Handle) u64 {
+    if (h.kind == file.MQUEUE) {
+        val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+        var events: u64 = 0;
+        if (q.count != 0 && (h.flags & abi.O_READ) != 0) { events = abi.EV_READ; }
+        if (q.count < q.maxmsg && (h.flags & abi.O_WRITE) != 0) { events = events | abi.EV_WRITE; }
+        ret events;
+    }
+    if (h.kind == file.LOCAL_SOCKET) { ret local.readiness(h.local); }
     if (h.kind == file.SOCK) { ret netio.readiness(h.sock); }
     if (h.kind == file.PIPE_R) {
         var ev: u64 = 0;

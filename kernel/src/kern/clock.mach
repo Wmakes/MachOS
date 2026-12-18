@@ -36,8 +36,15 @@ pub fun now() u64 {
 
 # the time is now Unix second t: the clock and the RTC
 pub fun set(t: u64) {
-    base_ns = t * 1000000000 - (mono_ns() - boot_ns);
-    rtc.write_epoch((t::i64 + offset)::u64);
+    set_ns(t * 1000000000);
+}
+
+pub fun wait_channel() u64 { ret (?base_ns)::u64; }
+pub fun set_ns(ns: u64) {
+    boot_ns = mono_ns(); base_ns = ns;
+    rtc.write_epoch(((ns / 1000000000)::i64 + offset)::u64);
+    proc.wakeup(wait_channel());
+    proc.clock_changed();
 }
 
 pub fun rtc_offset() i64 { ret offset; }

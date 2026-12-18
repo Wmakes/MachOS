@@ -23,6 +23,7 @@ use proc:   machos.kern.proc;
 use sys:    machos.kern.sys;
 use fs_lock: machos.kern.fs_lock;
 use work: machos.kern.work;
+use mmap: machos.kern.mmap;
 use abi:    sdk.abi;
 use procfs: machos.kern.procfs;
 use events: machos.kern.events;
@@ -227,6 +228,9 @@ fun kmain(handoff: u64) {
         make_dev(dev, ?tn[0], 4, vfs.DEV_TTY + ti);
         ti = ti + 1;
     }
+    val shm: *vfs.Node = vfs.create_ram(dev, "shm\0", 3, abi.KIND_DIR);
+    if (shm == nil) { kprint.panic("vfs: out of memory\0"); }
+    shm.mode = 0x3FF; # 01777: POSIX shared-memory namespace
     make_dev(dev, "null\0", 4, vfs.DEV_NULL);
     make_dev(dev, "zero\0", 4, vfs.DEV_ZERO);
     make_dev(dev, "events\0", 6, vfs.DEV_EVENTS);
@@ -245,6 +249,8 @@ fun kmain(handoff: u64) {
     smp.enable_shootdowns();
     work.configure(sys.begin_work, sys.end_work);
     proc.set_resource_cleanup(sys.cleanup_thread);
+    proc.set_map_cleanup(mmap.release_backings);
+    vfs.set_mapping_resize(mmap.resize_file);
     kprint.info("boot\0");
     kprint.puts("kernel ready after \0");
     val us: u64 = cpu.us_since_boot(cpu.rdtsc());

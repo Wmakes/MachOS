@@ -95,6 +95,7 @@ def main():
     ap.add_argument("--allow-reboot", action="store_true", help="let the guest restart during this session")
     ap.add_argument("--fsck", action="store_true")
     ap.add_argument("--disk2", help="attach this raw image as a second disk")
+    ap.add_argument("--output", default="out/headless", help="directory for this VM's sockets, firmware variables and logs")
     ap.add_argument("--boot", help="boot this image as it is instead of building one")
     ap.add_argument("--rescue", action="store_true", help="request one boot from RAM with disks unmounted")
     ap.add_argument("--nvme", action="store_true", help="attach the boot disk as NVMe instead of SATA")
@@ -111,7 +112,7 @@ def main():
         progress("building the disk image")
         mk = ["tools/mkimage.sh", a.profile] + ([] if a.keep else ["--fresh"]) + (["--rescue"] if a.rescue else [])
         img = subprocess.run(mk, check=True, stdout=subprocess.PIPE, text=True).stdout.strip().splitlines()[-1]
-    out = os.path.join("out", "headless")
+    out = a.output
     os.makedirs(out, exist_ok=True)
     ser, mon = os.path.join(out, "serial.sock"), os.path.join(out, "monitor.sock")
     for p in (ser, mon):

@@ -1,0 +1,104 @@
+# Connected local sockets: bounded byte streams and message-preserving datagrams.
+# The syscall scheduler lock protects endpoints, queues and lifetime.
+use abi: sdk.abi;
+use heap: machos.mm.heap;
+use mem: machos.kern.mem;
+use proc: machos.kern.proc;
+
+pub val CAPACITY: u64 = 65536;
+val MESSAGES: u64 = 128;
+pub rec Endpoint {
+    peer: *Endpoint;
+    buffer: u64;
+    head: u64;
+    count: u64;
+    lengths: [128]u64;
+    first: u64;
+    messages: u64;
+    kind: u64;
+    closed: u8;
+    read_closed: u8;
+    write_closed: u8;
+}
+
+pub fun pair(kind: u64, a: **Endpoint, b: **Endpoint) u8 {
+    val left: *Endpoint = heap.zalloc($size_of(Endpoint)::u64)::*Endpoint;
+    val right: *Endpoint = heap.zalloc($size_of(Endpoint)::u64)::*Endpoint;
+    if (left == nil || right == nil) { heap.free(left::u64); heap.free(right::u64); ret 0; }
+    left.buffer = heap.alloc(CAPACITY); right.buffer = heap.alloc(CAPACITY);
+    if (left.buffer == 0 || right.buffer == 0) {
+        heap.free(left.buffer); heap.free(right.buffer); heap.free(left::u64); heap.free(right::u64); ret 0;
+    }
+    left.kind = kind; right.kind = kind; left.peer = right; right.peer = left;
+    @a = left; @b = right; ret 1;
+}
+
+pub fun shutdown(s: *Endpoint, how: u64) u64 {
+    if (how > abi.SHUT_RDWR) { ret abi.err(abi.E_INVAL); }
+    if (how == abi.SHUT_RD || how == abi.SHUT_RDWR) { s.read_closed = 1; s.count = 0; s.messages = 0; }
+    if (how == abi.SHUT_WR || how == abi.SHUT_RDWR) { s.write_closed = 1; }
+    proc.wakeup(s::u64); proc.wakeup(s.peer::u64); ret 0;
+}
+
+pub fun close(s: *Endpoint) {
+    shutdown(s, abi.SHUT_RDWR); s.closed = 1;
+    if (s.peer.closed != 0) {
+        heap.free(s.peer.buffer); heap.free(s.peer::u64); heap.free(s.buffer); heap.free(s::u64);
+    }
+}
+
+pub fun read(s: *Endpoint, buffer: u64, length: u64, nonblock: u8) u64 {
+    if (length == 0 && s.kind == abi.SOCK_STREAM) { ret 0; }
+    for (s.count == 0 && s.messages == 0) {
+        if (s.read_closed != 0 || s.peer.write_closed != 0) { ret 0; }
+        if (nonblock != 0) { ret abi.err(abi.E_AGAIN); }
+        if (proc.interrupted(proc.current()) != 0) { ret abi.err(abi.E_INTR); }
+        proc.sleep_on(s::u64);
+    }
+    if (s.read_closed != 0) { ret 0; }
+    var available: u64 = s.count;
+    if (s.kind == abi.SOCK_DGRAM) { available = s.lengths[s.first]; }
+    var amount: u64 = length;
+    if (amount > available) { amount = available; }
+    val source: *u8 = s.buffer::*u8; val dest: *u8 = buffer::*u8;
+    var i: u64 = 0;
+    for (i < amount) { dest[i] = source[(s.head + i) % CAPACITY]; i = i + 1; }
+    var consumed: u64 = amount;
+    if (s.kind == abi.SOCK_DGRAM) { consumed = available; s.first = (s.first + 1) % MESSAGES; s.messages = s.messages - 1; }
+    s.head = (s.head + consumed) % CAPACITY; s.count = s.count - consumed;
+    proc.wakeup(s.peer::u64); ret amount;
+}
+
+pub fun write(s: *Endpoint, buffer: u64, length: u64, nonblock: u8) u64 {
+    if (s.kind == abi.SOCK_DGRAM && length > CAPACITY / 2) { ret abi.err(abi.E_MSGSIZE); }
+    if (length == 0 && s.kind == abi.SOCK_STREAM) { ret 0; }
+    val peer: *Endpoint = s.peer;
+    for {
+        if (s.write_closed != 0 || peer.read_closed != 0) {
+            proc.send(proc.current(), abi.SIGPIPE); ret abi.err(abi.E_PIPE);
+        }
+        if (s.kind == abi.SOCK_DGRAM) {
+            if (CAPACITY - peer.count >= length && peer.messages < MESSAGES) { brk; }
+        } or { if (peer.count < CAPACITY) { brk; } }
+        if (nonblock != 0) { ret abi.err(abi.E_AGAIN); }
+        if (proc.interrupted(proc.current()) != 0) { ret abi.err(abi.E_INTR); }
+        proc.sleep_on(s::u64);
+    }
+    var amount: u64 = length;
+    if (amount > CAPACITY - peer.count) { amount = CAPACITY - peer.count; }
+    val source: *u8 = buffer::*u8; val dest: *u8 = peer.buffer::*u8;
+    var i: u64 = 0;
+    for (i < amount) { dest[(peer.head + peer.count + i) % CAPACITY] = source[i]; i = i + 1; }
+    peer.count = peer.count + amount;
+    if (s.kind == abi.SOCK_DGRAM) { peer.lengths[(peer.first + peer.messages) % MESSAGES] = amount; peer.messages = peer.messages + 1; }
+    proc.wakeup(peer::u64); ret amount;
+}
+
+pub fun readiness(s: *Endpoint) u64 {
+    var events: u64 = 0;
+    if (s.count != 0 || s.messages != 0 || s.read_closed != 0 || s.peer.write_closed != 0) { events = abi.EV_READ; }
+    if (s.peer.closed != 0) { events = events | abi.EV_HANGUP; }
+    if (s.write_closed != 0 || s.peer.read_closed != 0) { ret events | abi.EV_WRITE | abi.EV_ERROR; }
+    if (s.peer.count < CAPACITY && (s.kind == abi.SOCK_STREAM || s.peer.messages < MESSAGES)) { events = events | abi.EV_WRITE; }
+    ret events;
+}

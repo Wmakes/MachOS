@@ -13,8 +13,11 @@ use mem:  machos.kern.mem;
 use vfs:  machos.fs.vfs;
 use file: machos.fs.file;
 use work: machos.kern.work;
+use fs_lock: machos.kern.fs_lock;
+use clock: machos.kern.clock;
 
 val PAGE: u64 = 4096;
+pub val REGION_LIMIT: u64 = 4096; # bound per-process kernel metadata
 pub val MAX: u64 = 0xFFFFFFFFFFFFFFFF; # "no such region"
 pub val GAP: u64 = 0x1000000;       # 16 MiB kept free above the heap and below the stack
 
@@ -38,10 +41,12 @@ fun find(p: *proc.Proc, va: u64) u64 {
 
 # room for `need` regions (the array doubles); whether there is
 fun ensure(p: *proc.Proc, need: u64) u8 {
+    if (need > REGION_LIMIT) { ret 0; }
     if (need <= p.maps_cap) { ret 1; }
     var cap: u64 = p.maps_cap * 2;
     if (cap < 16) { cap = 16; }
     if (cap < need) { cap = need; }
+    if (cap > REGION_LIMIT) { cap = REGION_LIMIT; }
     val fresh: u64 = heap.alloc(cap * $size_of(proc.Region)::u64);
     if (fresh == 0) { ret 0; }
     if (p.nmaps > 0) { mem.copy(fresh, p.maps::u64, p.nmaps * $size_of(proc.Region)::u64); }
@@ -57,37 +62,40 @@ pub fun copy_regions(c: *proc.Proc, p: *proc.Proc) u8 {
     if (ensure(c, p.nmaps) == 0) { ret 0; }
     if (p.nmaps > 0) { mem.copy(c.maps::u64, p.maps::u64, p.nmaps * $size_of(proc.Region)::u64); }
     c.nmaps = p.nmaps;
+    var i: u64 = 0;
+    for (i < c.nmaps) { c.maps[i].locked = 0; retain_backing(?c.maps[i]); i = i + 1; }
     ret 1;
 }
 
 # Append after reserving capacity, without merging a piece being edited.
 fun append(p: *proc.Proc, start: u64, end: u64, prot: u64) {
-    p.maps[p.nmaps].start = start;
-    p.maps[p.nmaps].end = end;
-    p.maps[p.nmaps].prot = prot;
+    p.maps[p.nmaps] = proc.Region{start: start, end: end, prot: prot};
     p.nmaps = p.nmaps + 1;
 }
 
-fun add(p: *proc.Proc, start: u64, end: u64, prot: u64) u8 {
+fun add(p: *proc.Proc, start: u64, end: u64, prot: u64, data_mapping: u8, locked: u8) u8 {
+    if (budget(p, end - start, 0) == 0) { ret 0; }
     # Consecutive page-allocator requests share permissions and addresses.
     # Keep them in one region so allocation faults do not scan one entry per
     # small allocation. munmap and mprotect still split at page boundaries.
     if (p.nmaps > 0) {
         val last: *proc.Region = ?p.maps[p.nmaps - 1];
-        if (last.prot == prot && last.start == end) { last.start = start; ret 1; }
-        if (last.prot == prot && last.end == start) { last.end = end; ret 1; }
+        if (last.backing == 0 && last.data_mapping == data_mapping && last.locked == locked && last.prot == prot && last.start == end) { last.start = start; p.virtual_bytes = p.virtual_bytes + end - start; ret 1; }
+        if (last.backing == 0 && last.data_mapping == data_mapping && last.locked == locked && last.prot == prot && last.end == start) { last.end = end; p.virtual_bytes = p.virtual_bytes + end - start; ret 1; }
     }
     if (ensure(p, p.nmaps + 1) == 0) { ret 0; }
-    append(p, start, end, prot);
+    append(p, start, end, prot); p.maps[p.nmaps - 1].data_mapping = data_mapping; p.maps[p.nmaps - 1].locked = locked;
+    p.virtual_bytes = p.virtual_bytes + end - start;
     ret 1;
 }
 
 # reserve [start, end) for the process with prot, its pages given memory
 # when touched (exec: the stack); whether there was room
-pub fun reserve(p: *proc.Proc, start: u64, end: u64, prot: u64) u8 { ret add(p, start, end, prot); }
+pub fun reserve(p: *proc.Proc, start: u64, end: u64, prot: u64) u8 { ret add(p, start, end, prot, 0, 0); }
 
 fun remove_at(p: *proc.Proc, i: u64) {
     # Region order is not observable; avoid shifting the remaining mappings.
+    release_backing(?p.maps[i]);
     p.nmaps = p.nmaps - 1;
     if (i != p.nmaps) { p.maps[i] = p.maps[p.nmaps]; }
 }
@@ -106,13 +114,17 @@ fun cut(p: *proc.Proc, a: u64, b: u64) u8 {
         val s: u64 = p.maps[i].start;
         val t: u64 = p.maps[i].end;
         val pr: u64 = p.maps[i].prot;
+        val original: proc.Region = p.maps[i];
         if (t <= a || s >= b) {
             i = i + 1;
             cnt;
         }
+        var removed_start: u64 = s; var removed_end: u64 = t;
+        if (removed_start < a) { removed_start = a; } if (removed_end > b) { removed_end = b; }
+        p.virtual_bytes = p.virtual_bytes - (removed_end - removed_start);
         if (s < a && t > b) { # split in two
             p.maps[i].end = a;
-            append(p, b, t, pr);
+            append_slice(p, b, t, original, pr);
             i = i + 1;
             cnt;
         }
@@ -122,6 +134,7 @@ fun cut(p: *proc.Proc, a: u64, b: u64) u8 {
             cnt;
         }
         if (t > b) {
+            if (p.maps[i].backing != 0) { p.maps[i].file_offset = p.maps[i].file_offset + b - s; }
             p.maps[i].start = b;
             i = i + 1;
             cnt;
@@ -133,14 +146,15 @@ fun cut(p: *proc.Proc, a: u64, b: u64) u8 {
 
 # give the untouched page at `va` its memory; 0 if `va` is not in a region
 # that allows the access
-fun fill(p: *proc.Proc, va: u64, write: u8) u8 {
+fun fill(p: *proc.Proc, va: u64, write: u8, force: u8) u8 {
     val i: u64 = find(p, va);
     if (i == MAX) { ret 0; }
     val prot: u64 = p.maps[i].prot;
-    if ((prot & (abi.PROT_READ | abi.PROT_WRITE | abi.PROT_EXEC)) == 0) { ret 0; }
+    if (force == 0 && (prot & (abi.PROT_READ | abi.PROT_WRITE | abi.PROT_EXEC)) == 0) { ret 0; }
     if (write != 0 && (prot & abi.PROT_WRITE) == 0) { ret 0; }
     val pg: u64 = va & ~(PAGE - 1);
     if ((vmm.lookup(p.pml4, pg) & vmm.P) != 0) { ret 1; } # already there
+    if (p.maps[i].backing != 0) { ret fill_file(p, pg, write, force); }
     # Small forward runs amortize page faults without committing a whole
     # reservation. Reserve physical pages under the lock, then zero private
     # pages in parallel; none is user-visible until initialization finishes.
@@ -156,7 +170,7 @@ fun fill(p: *proc.Proc, va: u64, write: u8) u8 {
     }
     if (count == 0) { ret 0; }
     var unlocked: u8 = 0;
-    if (count > 1) { unlocked = work.begin(work.MEMORY); }
+    if (count > 1 && force == 0) { unlocked = work.begin(work.MEMORY); }
     var j: u64 = 0;
     for (j < count) { mem.fill(vmm.phys_to_virt(pages[j]), 0, PAGE); j = j + 1; }
     work.end(unlocked);
@@ -176,7 +190,7 @@ fun fill(p: *proc.Proc, va: u64, write: u8) u8 {
 # touched a reserved page for the first time
 pub fun fault(p: *proc.Proc, va: u64, err: u64) u8 {
     if ((err & 1) != 0) { ret 0; } # the page is there: a protection fault
-    ret fill(p, va, ((err & 2) != 0)::u8);
+    ret fill(p, va, ((err & 2) != 0)::u8, 0);
 }
 
 # whether part of [va, va+n) is in a region that may not be written (so a
@@ -195,7 +209,7 @@ pub fun touch(p: *proc.Proc, va: u64, n: u64, write: u8) {
     if (n == 0 || p.nmaps == 0 || va >= vmm.USER_END || n > vmm.USER_END - va) { ret; }
     var pg: u64 = va & ~(PAGE - 1);
     for (pg < va + n) {
-        if ((vmm.lookup(p.pml4, pg) & vmm.P) == 0) { fill(p, pg, write); }
+        if ((vmm.lookup(p.pml4, pg) & vmm.P) == 0) { fill(p, pg, write, 0); }
         pg = pg + PAGE;
     }
 }
@@ -240,7 +254,10 @@ pub fun munmap(p: *proc.Proc, addr: u64, len: u64) u64 {
     if ((addr & (PAGE - 1)) != 0 || len == 0 || addr >= vmm.USER_END || len > vmm.USER_END - addr) { ret abi.err(abi.E_INVAL); }
     val end: u64 = (addr + len + PAGE - 1) & ~(PAGE - 1);
     if (end > vmm.USER_END || end < addr) { ret abi.err(abi.E_INVAL); }
+    val direct: u64 = direct_bytes(p, addr, end);
+    mark_modified(p, addr, end);
     if (cut(p, addr, end) == 0) { ret abi.err(abi.E_NOMEM); }
+    p.virtual_bytes = p.virtual_bytes - direct;
     unmap_pages(p, addr, end);
     ret 0;
 }
@@ -259,6 +276,7 @@ pub fun mprotect(p: *proc.Proc, addr: u64, len: u64, prot: u64) u64 {
     var i: u64 = 0;
     for (i < count) {
         if (p.maps[i].end > addr && p.maps[i].start < end) {
+            if (p.maps[i].backing != 0 && (prot & ~p.maps[i].max_prot) != 0) { ret abi.err(abi.E_ACCES); }
             var a: u64 = p.maps[i].start;
             var b: u64 = p.maps[i].end;
             if (a < addr) { a = addr; }
@@ -276,9 +294,14 @@ pub fun mprotect(p: *proc.Proc, addr: u64, len: u64, prot: u64) u64 {
         val s: u64 = p.maps[i].start;
         val t: u64 = p.maps[i].end;
         val old: u64 = p.maps[i].prot;
+        val original: proc.Region = p.maps[i];
         if (t > addr && s < end) {
-            if (s < addr) { append(p, s, addr, old); p.maps[i].start = addr; }
-            if (t > end) { append(p, end, t, old); p.maps[i].end = end; }
+            if (s < addr) {
+                append_slice(p, s, addr, original, old);
+                p.maps[i].start = addr;
+                if (p.maps[i].backing != 0) { p.maps[i].file_offset = original.file_offset + addr - s; }
+            }
+            if (t > end) { append_slice(p, end, t, original, old); p.maps[i].end = end; }
             p.maps[i].prot = prot;
         }
         i = i + 1;
@@ -292,7 +315,8 @@ pub fun mprotect(p: *proc.Proc, addr: u64, len: u64, prot: u64) u64 {
             var f: u64 = page_flags(prot);
             # Pages already read-only at fork have no COW bit yet. A write
             # upgrade must not expose their shared physical page as writable.
-            if ((e & vmm.COW) != 0 || ((prot & abi.PROT_WRITE) != 0 && pmm.shared(e & 0x000FFFFFFFFFF000) != 0)) {
+            f = f | (e & vmm.SHARED);
+            if ((e & vmm.SHARED) == 0 && ((e & vmm.COW) != 0 || ((prot & abi.PROT_WRITE) != 0 && pmm.shared(e & 0x000FFFFFFFFFF000) != 0))) {
                 f = (f & ~vmm.W) | vmm.COW;
             }
             vmm.map(p.pml4, va, e & 0x000FFFFFFFFFF000, f);
@@ -306,6 +330,7 @@ pub fun mprotect(p: *proc.Proc, addr: u64, len: u64, prot: u64) u64 {
 fun load_file(p: *proc.Proc, nd: *vfs.Node, off: u64, va: u64, len: u64, prot: u64) u64 {
     var at: u64 = 0;
     for (at < len) {
+        if (off + at >= nd.size) { brk; }
         val pa: u64 = pmm.alloc();
         if (pa == 0) { ret abi.err(abi.E_NOMEM); }
         if (off + at < nd.size) {
@@ -329,36 +354,64 @@ fun load_file(p: *proc.Proc, nd: *vfs.Node, off: u64, va: u64, len: u64, prot: u
 }
 
 pub fun mmap(p: *proc.Proc, addr: u64, len: u64, prot: u64, flags: u64, h: *file.Handle, off: u64) u64 {
-    if (len == 0 || len > vmm.USER_END) { ret abi.err(abi.E_INVAL); }
+    if (len == 0) { ret abi.err(abi.E_INVAL); }
+    if (len > vmm.USER_END) { ret abi.err(abi.E_NOMEM); }
     val size: u64 = (len + PAGE - 1) & ~(PAGE - 1);
-    val anon: u8 = ((flags & abi.MAP_ANONYMOUS) != 0)::u8;
+    var anon: u8 = ((flags & abi.MAP_ANONYMOUS) != 0)::u8;
     val sharing: u64 = flags & (abi.MAP_PRIVATE | abi.MAP_SHARED);
     if ((sharing != abi.MAP_PRIVATE && sharing != abi.MAP_SHARED) ||
         (flags & ~(abi.MAP_PRIVATE | abi.MAP_SHARED | abi.MAP_ANONYMOUS | abi.MAP_FIXED)) != 0 ||
         (prot & ~(abi.PROT_READ | abi.PROT_WRITE | abi.PROT_EXEC)) != 0) { ret abi.err(abi.E_INVAL); }
     var nd: *vfs.Node = nil;
+    if (anon == 0 && h != nil && h.kind == file.NODE && h.node.kind == abi.KIND_DEV && h.node.dev == vfs.DEV_ZERO) {
+        if ((h.flags & abi.O_READ) == 0) { ret abi.err(abi.E_ACCES); }
+        anon = 1;
+    }
     if (anon == 0) {
-        if (h == nil || h.kind != file.NODE) { ret abi.err(abi.E_BADF); }
+        if (h == nil) { ret abi.err(abi.E_BADF); }
+        if (h.kind != file.NODE) { ret abi.err(abi.E_NODEV); }
         nd = h.node;
-        if (nd.kind != abi.KIND_FILE) { ret abi.err(abi.E_ACCES); }
+        if (nd.kind != abi.KIND_FILE) { ret abi.err(abi.E_NODEV); }
         if ((h.flags & abi.O_READ) == 0) { ret abi.err(abi.E_ACCES); }
         if ((off & (PAGE - 1)) != 0 || off > MAX - size) { ret abi.err(abi.E_INVAL); }
-        # writes to a shared mapping would have to reach the file: not yet
-        if ((flags & abi.MAP_SHARED) != 0 && (prot & abi.PROT_WRITE) != 0) { ret abi.err(abi.E_NOTSUP); }
+        if ((flags & abi.MAP_SHARED) != 0) {
+            if ((prot & abi.PROT_WRITE) != 0 && (h.flags & abi.O_WRITE) == 0) { ret abi.err(abi.E_ACCES); }
+            val ready: u64 = vfs.page_backed(nd);
+            if (abi.is_err(ready) != 0) { ret ready; }
+        }
     }
+    var credit: u64 = 0; var direct: u64 = 0;
+    if ((flags & abi.MAP_FIXED) != 0) {
+        if ((addr & (PAGE - 1)) != 0 || addr == 0) { ret abi.err(abi.E_INVAL); }
+        if (addr >= vmm.USER_END || size > vmm.USER_END - addr) { ret abi.err(abi.E_NOMEM); }
+        direct = direct_bytes(p, addr, addr + size); credit = direct;
+        var i: u64 = 0;
+        for (i < p.nmaps) {
+            var a: u64 = p.maps[i].start; var b: u64 = p.maps[i].end;
+            if (a < addr) { a = addr; } if (b > addr + size) { b = addr + size; }
+            if (b > a) { credit = credit + b - a; }
+            i = i + 1;
+        }
+    }
+    if (anon != 0 && data_budget(p, size, addr, addr + size * ((flags & abi.MAP_FIXED) != 0)::u64) == 0) { ret abi.err(abi.E_NOMEM); }
+    if (budget(p, size, credit) == 0) { ret abi.err(abi.E_NOMEM); }
     # MAP_FIXED may split one existing region and append the new mapping.
     if (ensure(p, p.nmaps + 2) == 0) { ret abi.err(abi.E_NOMEM); }
     var at: u64 = 0;
     if ((flags & abi.MAP_FIXED) != 0) {
         if ((addr & (PAGE - 1)) != 0 || addr == 0 || addr + size > vmm.USER_END || addr + size < addr) { ret abi.err(abi.E_INVAL); }
-        at = addr;
+        at = addr; p.fixed_maps = 1;
         if (cut(p, at, at + size) == 0) { ret abi.err(abi.E_NOMEM); }
+        p.virtual_bytes = p.virtual_bytes - direct;
         unmap_pages(p, at, at + size);
     } or {
         var ceiling: u64 = p.mmap_next;
         for {
             if (ceiling < size || ceiling - size < floor(p)) { ret abi.err(abi.E_NOMEM); }
             at = ceiling - size;
+            # Without fixed placements, the allocation frontier is already
+            # below all live mappings; avoid quadratic metadata scans.
+            if (p.fixed_maps == 0) { brk; }
             var collision: u8 = 0;
             var i: u64 = 0;
             for (i < p.nmaps) {
@@ -372,15 +425,349 @@ pub fun mmap(p: *proc.Proc, addr: u64, len: u64, prot: u64, flags: u64, h: *file
             if (collision == 0) { brk; }
         }
     }
-    if (add(p, at, at + size, prot) == 0) { ret abi.err(abi.E_NOMEM); }
+    if (anon != 0) {
+        if (add(p, at, at + size, prot, 1, p.lock_future) == 0) { ret abi.err(abi.E_NOMEM); }
+        p.maps[find(p, at)].data_mapping = 1;
+    } or {
+        append(p, at, at + size, prot); p.virtual_bytes = p.virtual_bytes + size;
+        val region: *proc.Region = ?p.maps[p.nmaps - 1];
+        region.backing = nd::u64; region.file_offset = off; region.shared = (sharing == abi.MAP_SHARED)::u8;
+        region.max_prot = abi.PROT_READ | abi.PROT_EXEC | abi.PROT_WRITE;
+        if (region.shared != 0 && (h.flags & abi.O_WRITE) == 0) { region.max_prot = region.max_prot & ~abi.PROT_WRITE; }
+        retain_backing(region);
+    }
     if (anon == 0) {
-        val result: u64 = load_file(p, nd, off, at, size, prot);
+        var result: u64 = 0;
+        if (sharing == abi.MAP_SHARED) {
+            var done: u64 = 0;
+            for (done < size && off + done < nd.size) {
+                var physical: u64 = 0; result = vfs.shared_page(nd, off + done, ?physical);
+                if (abi.is_err(result) != 0) { brk; }
+                if (vmm.map(p.pml4, at + done, physical, page_flags(prot) | vmm.SHARED) == 0) { result = abi.err(abi.E_NOMEM); brk; }
+                pmm.share(physical); p.pages = p.pages + 1; done = done + PAGE;
+            }
+        } or { result = load_file(p, nd, off, at, size, prot); }
         if (abi.is_err(result) != 0) {
             cut(p, at, at + size);
             unmap_pages(p, at, at + size);
             ret result;
         }
     }
+    if (anon != 0 && sharing == abi.MAP_SHARED) {
+        # Populate before returning so an untouched mapping also shares pages
+        # after fork. Refcounts release them on unmap and process teardown.
+        var offset: u64 = 0;
+        for (offset < size) {
+            var pa: u64 = 0;
+            if (pmm.free_pages() > 32) { pa = pmm.alloc(); }
+            if (pa == 0 || vmm.map(p.pml4, at + offset, pa, page_flags(prot) | vmm.SHARED) == 0) {
+                if (pa != 0) { pmm.free(pa); }
+                cut(p, at, at + size); unmap_pages(p, at, at + size);
+                ret abi.err(abi.E_NOMEM);
+            }
+            p.pages = p.pages + 1; offset = offset + PAGE;
+        }
+    }
+    if (p.lock_future != 0) {
+        val result: u64 = lock_budget(p, at, at + size);
+        if (abi.is_err(result) != 0) {
+            cut(p, at, at + size); unmap_pages(p, at, at + size);
+            ret abi.err(abi.E_AGAIN);
+        }
+    }
+    if (p.lock_future != 0 && anon != 0 && sharing == abi.MAP_PRIVATE) {
+        val result: u64 = lock_range(p, at, size, 1, 0);
+        if (abi.is_err(result) != 0) {
+            cut(p, at, at + size);
+            unmap_pages(p, at, at + size);
+            ret result;
+        }
+    }
+    if (p.lock_future != 0) { p.maps[find(p, at)].locked = 1; }
     if ((flags & abi.MAP_FIXED) == 0) { p.mmap_next = at; }
     ret at;
+}
+
+fun retain_backing(region: *proc.Region) {
+    if (region.backing != 0) { val nd: *vfs.Node = region.backing::*vfs.Node; nd.opens = nd.opens + 1; }
+}
+fun release_backing(region: *proc.Region) {
+    val backing: u64 = region.backing; region.backing = 0;
+    if (backing != 0) { vfs.release(backing::*vfs.Node); }
+}
+pub fun release_regions(regions: *proc.Region, count: u64) {
+    var i: u64 = 0; for (i < count) { release_backing(?regions[i]); i = i + 1; }
+}
+pub fun release_backings(p: *proc.Proc) { release_regions(p.maps, p.nmaps); }
+fun append_slice(p: *proc.Proc, start: u64, end: u64, original: proc.Region, prot: u64) {
+    val index: u64 = p.nmaps; p.maps[index] = original;
+    p.maps[index].start = start; p.maps[index].end = end; p.maps[index].prot = prot;
+    if (original.backing != 0) { p.maps[index].file_offset = original.file_offset + start - original.start; }
+    retain_backing(?p.maps[index]); p.nmaps = p.nmaps + 1;
+}
+fun fill_file(p: *proc.Proc, address: u64, write: u8, force: u8) u8 {
+    fs_lock.acquire();
+    # The region may have changed while waiting for filesystem serialization.
+    val index: u64 = find(p, address);
+    if (index == MAX || p.maps[index].backing == 0) { fs_lock.release(); ret 0; }
+    val region: proc.Region = p.maps[index];
+    if ((force == 0 && region.prot == abi.PROT_NONE) || (write != 0 && (region.prot & abi.PROT_WRITE) == 0)) { fs_lock.release(); ret 0; }
+    val nd: *vfs.Node = region.backing::*vfs.Node;
+    val offset: u64 = region.file_offset + address - region.start;
+    if (offset >= nd.size) { fs_lock.release(); ret 0; }
+    if (region.shared != 0) {
+        var physical: u64 = 0; val result: u64 = vfs.shared_page(nd, offset, ?physical);
+        if (abi.is_err(result) != 0) { fs_lock.release(); ret 0; }
+        if (vmm.map(p.pml4, address, physical, page_flags(region.prot) | vmm.SHARED) == 0) { fs_lock.release(); ret 0; }
+        pmm.share(physical); p.pages = p.pages + 1;
+    } or {
+        val result: u64 = load_file(p, nd, offset, address, PAGE, region.prot);
+        if (abi.is_err(result) != 0) { fs_lock.release(); ret 0; }
+    }
+    fs_lock.release(); ret 1;
+}
+pub fun bus_fault(p: *proc.Proc, address: u64) u8 {
+    val index: u64 = find(p, address);
+    if (index == MAX || p.maps[index].backing == 0 || p.maps[index].prot == abi.PROT_NONE) { ret 0; }
+    val region: *proc.Region = ?p.maps[index];
+    val nd: *vfs.Node = region.backing::*vfs.Node;
+    # The final partial page remains accessible; whole pages past EOF do not.
+    val offset: u64 = region.file_offset + (address & ~(PAGE - 1)) - region.start;
+    ret (offset >= nd.size)::u8;
+}
+pub fun resize_file(nd: *vfs.Node, size: u64) {
+    val cutoff: u64 = (size + PAGE - 1) & ~(PAGE - 1);
+    var slot: u64 = 0;
+    for (slot < proc.MAX) {
+        val p: *proc.Proc = proc.slot(slot);
+        if (p.state != proc.FREE && p.leader == nil && p.pml4 != 0) {
+            var i: u64 = 0;
+            for (i < p.nmaps) {
+                val region: *proc.Region = ?p.maps[i];
+                if (region.backing == nd::u64) {
+                    var first: u64 = region.start;
+                    if (cutoff > region.file_offset) {
+                        val delta: u64 = cutoff - region.file_offset;
+                        if (delta >= region.end - region.start) { i = i + 1; cnt; }
+                        first = first + delta;
+                    }
+                    unmap_pages(p, first, region.end);
+                }
+                i = i + 1;
+            }
+        }
+        slot = slot + 1;
+    }
+}
+
+# RAM mappings are already coherent with file I/O. Track actual CPU writes
+# for timestamps; there is no separate storage writeback for this filesystem.
+fun mark_modified(p: *proc.Proc, start: u64, end: u64) {
+    var i: u64 = 0;
+    for (i < p.nmaps) {
+        val region: *proc.Region = ?p.maps[i];
+        if (region.backing != 0 && region.shared != 0 && region.start < end && region.end > start) {
+            var at: u64 = region.start; var stop: u64 = region.end;
+            if (at < start) { at = start; } if (stop > end) { stop = end; }
+            for (at < stop) {
+                val entry: u64 = vmm.lookup(p.pml4, at);
+                if ((entry & (vmm.P | vmm.D)) == (vmm.P | vmm.D)) {
+                    val nd: *vfs.Node = region.backing::*vfs.Node; nd.mtime = clock.now();
+                    vmm.map(p.pml4, at, entry & 0x000FFFFFFFFFF000, entry & ~0x000FFFFFFFFFF000u64 & ~vmm.D);
+                }
+                at = at + PAGE;
+            }
+        }
+        i = i + 1;
+    }
+}
+pub fun sync(p: *proc.Proc, address: u64, length: u64, flags: u64) u64 {
+    # MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4; never accept conflicting modes.
+    if ((address & (PAGE - 1)) != 0 || (flags & ~7u64) != 0 || (flags & 5) == 5) { ret abi.err(abi.E_INVAL); }
+    if (address >= vmm.USER_END || length > vmm.USER_END - address) { ret abi.err(abi.E_NOMEM); }
+    if (length == 0) { ret 0; }
+    val end: u64 = (address + length + PAGE - 1) & ~(PAGE - 1);
+    var at: u64 = address;
+    for (at < end) {
+        if (find(p, at) == MAX && (vmm.lookup(p.pml4, at) & vmm.P) == 0) { ret abi.err(abi.E_NOMEM); }
+        at = at + PAGE;
+    }
+    if ((flags & 2) != 0) {
+        var index: u64 = 0;
+        for (index < p.nmaps) {
+            val region: proc.Region = p.maps[index];
+            if (region.locked != 0 && region.start < end && region.end > address) { ret abi.err(abi.E_BUSY); }
+            index = index + 1;
+        }
+    }
+    mark_modified(p, address, end); ret 0;
+}
+
+pub fun contains(p: *proc.Proc, address: u64) u8 { ret (find(p, address) != MAX)::u8; }
+pub fun budget(p: *proc.Proc, bytes: u64, credit: u64) u8 {
+    if (credit > p.virtual_bytes) { ret 0; }
+    val used: u64 = p.virtual_bytes - credit;
+    if (used > p.virtual_soft) { ret 0; }
+    ret (bytes <= p.virtual_soft - used)::u8;
+}
+rec DirectRange { process: *proc.Proc; start: u64; end: u64; }
+fun count_direct(context: u64, address: u64, entry: u64) u64 {
+    val range: *DirectRange = context::*DirectRange;
+    if (address < range.start || address >= range.end || contains(range.process, address) != 0) { ret 0; }
+    ret PAGE;
+}
+fun direct_bytes(p: *proc.Proc, start: u64, end: u64) u64 {
+    # ELF/heap pages live below brk; high address mappings are all regions.
+    if (start >= p.brk) { ret 0; }
+    var range: DirectRange = DirectRange{process: p, start: start, end: end};
+    ret vmm.fold_user_pages(p.pml4, (?range)::u64, count_direct);
+}
+
+# sbrk commits its break only after every new page is available.
+pub fun rollback_direct(p: *proc.Proc, start: u64, end: u64) {
+    var at: u64 = start;
+    for (at < end) {
+        val physical: u64 = vmm.unmap(p.pml4, at);
+        if (physical != 0) { pmm.release(physical); p.pages = p.pages - 1; p.virtual_bytes = p.virtual_bytes - PAGE; }
+        if (((at + PAGE) & 0x1FFFFF) == 0 || at + PAGE == end) { vmm.prune(p.pml4, at); }
+        at = at + PAGE;
+    }
+}
+
+# MachOS has no paging to disk. A populated page remains resident until
+# unmapped, so range locking must populate every page before returning.
+fun lock_budget(p: *proc.Proc, start: u64, end: u64) u64 {
+    if (p.euid == 0) { ret 0; }
+    if (p.memlock_soft == 0) { ret abi.err(abi.E_PERM); }
+    var bytes: u64 = end - start;
+    var index: u64 = 0;
+    for (index < p.nmaps) {
+        val region: proc.Region = p.maps[index];
+        if (region.locked != 0) {
+            var low: u64 = region.start;
+            var high: u64 = region.end;
+            if (low < start) { low = start; }
+            if (high > end) { high = end; }
+            bytes = bytes + region.end - region.start;
+            if (high > low) { bytes = bytes - (high - low); }
+        }
+        index = index + 1;
+    }
+    if (bytes > p.memlock_soft) { ret abi.err(abi.E_NOMEM); }
+    ret 0;
+}
+
+pub fun lock_range(p: *proc.Proc, address: u64, length: u64, populate: u8, record: u8) u64 {
+    if (length == 0) { ret 0; }
+    if (length > 0xFFFFFFFFFFFFFFFF - address) { ret abi.err(abi.E_INVAL); }
+    if (address >= vmm.USER_END || length > vmm.USER_END - address) { ret abi.err(abi.E_NOMEM); }
+    val start: u64 = address & ~(PAGE - 1);
+    val end: u64 = address + length;
+    var page: u64 = start;
+    for (page < end) {
+        if ((vmm.lookup(p.pml4, page) & vmm.P) == 0 && find(p, page) == MAX) {
+            ret abi.err(abi.E_NOMEM);
+        }
+        page = page + PAGE;
+    }
+    if (populate != 0 && record != 0) {
+        val result: u64 = lock_budget(p, start, (end + PAGE - 1) & ~(PAGE - 1));
+        if (abi.is_err(result) != 0) { ret result; }
+    }
+    if (populate != 0) {
+        page = start;
+        for (page < end) {
+            if ((vmm.lookup(p.pml4, page) & vmm.P) == 0 && fill(p, page, 0, 1) == 0) {
+                ret abi.err(abi.E_AGAIN);
+            }
+            page = page + PAGE;
+        }
+    }
+    if (record == 0) { ret 0; }
+    val count: u64 = p.nmaps;
+    var extra: u64 = 0;
+    var index: u64 = 0;
+    val limit: u64 = (end + PAGE - 1) & ~(PAGE - 1);
+    for (index < count) {
+        val region: proc.Region = p.maps[index];
+        if (region.locked != populate && region.start < limit && region.end > start) {
+            if (region.start < start) { extra = extra + 1; }
+            if (region.end > limit) { extra = extra + 1; }
+        }
+        index = index + 1;
+    }
+    if (ensure(p, count + extra) == 0) { ret abi.err(abi.E_NOMEM); }
+    index = 0;
+    for (index < count) {
+        val region: proc.Region = p.maps[index];
+        if (region.locked != populate && region.start < limit && region.end > start) {
+            if (region.start < start) {
+                append_slice(p, region.start, start, region, region.prot);
+                p.maps[index].start = start;
+                if (region.backing != 0) { p.maps[index].file_offset = region.file_offset + start - region.start; }
+            }
+            if (region.end > limit) {
+                append_slice(p, limit, region.end, region, region.prot);
+                p.maps[index].end = limit;
+            }
+            p.maps[index].locked = populate;
+        }
+        index = index + 1;
+    }
+
+    ret 0;
+}
+
+pub fun lock_all(p: *proc.Proc, flags: u64) u64 {
+    if (flags == 0 || (flags & ~3u64) != 0) { ret abi.err(abi.E_INVAL); }
+    if (p.euid != 0) {
+        if (p.memlock_soft == 0) { ret abi.err(abi.E_PERM); }
+        if ((flags & 1) != 0 && p.virtual_bytes > p.memlock_soft) { ret abi.err(abi.E_NOMEM); }
+    }
+    if ((flags & 1) != 0) {
+        var index: u64 = 0;
+        for (index < p.nmaps) {
+            val region: proc.Region = p.maps[index];
+            var end: u64 = region.end;
+            if (region.backing != 0) {
+                val node: *vfs.Node = region.backing::*vfs.Node;
+                if (region.file_offset >= node.size) { index = index + 1; cnt; }
+                val bytes: u64 = node.size - region.file_offset;
+                if (bytes < end - region.start) { end = region.start + bytes; }
+            }
+            val result: u64 = lock_range(p, region.start, end - region.start, 1, 0);
+            if (abi.is_err(result) != 0) { ret result; }
+            index = index + 1;
+        }
+    }
+    if ((flags & 1) != 0) {
+        var index: u64 = 0;
+        for (index < p.nmaps) { p.maps[index].locked = 1; index = index + 1; }
+    }
+    if ((flags & 2) != 0) { p.lock_future = 1; }
+    ret 0;
+}
+
+pub fun unlock_all(p: *proc.Proc) {
+    var index: u64 = 0;
+    for (index < p.nmaps) { p.maps[index].locked = 0; index = index + 1; }
+    p.lock_future = 0;
+}
+
+pub fun data_budget(p: *proc.Proc, bytes: u64, replace_start: u64, replace_end: u64) u8 {
+    var used: u64 = p.brk - p.brk_base;
+    var index: u64 = 0;
+    for (index < p.nmaps) {
+        val region: proc.Region = p.maps[index];
+        if (region.data_mapping != 0) {
+            used = used + region.end - region.start;
+            var low: u64 = region.start; var high: u64 = region.end;
+            if (low < replace_start) { low = replace_start; }
+            if (high > replace_end) { high = replace_end; }
+            if (high > low) { used = used - (high - low); }
+        }
+        index = index + 1;
+    }
+    if (used > p.data_soft) { ret 0; }
+    ret (bytes <= p.data_soft - used)::u8;
 }

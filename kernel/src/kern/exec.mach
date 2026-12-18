@@ -50,6 +50,8 @@ pub fun map_user_page(p: *proc.Proc, va: u64, flags: u64) u8 {
         vmm.map(p.pml4, va, e & 0x000FFFFFFFFFF000, merged);
         ret 1;
     }
+    val direct: u8 = (mmap.contains(p, va) == 0)::u8;
+    if (direct != 0 && mmap.budget(p, PAGE, 0) == 0) { ret 0; }
     val pa: u64 = pmm.alloc();
     if (pa == 0) { ret 0; }
     if (vmm.map(p.pml4, va, pa, flags | vmm.U) == 0) {
@@ -57,6 +59,7 @@ pub fun map_user_page(p: *proc.Proc, va: u64, flags: u64) u8 {
         ret 0;
     }
     p.pages = p.pages + 1;
+    if (direct != 0) { p.virtual_bytes = p.virtual_bytes + PAGE; }
     ret 1;
 }
 
@@ -218,7 +221,7 @@ fun load_image(p: *proc.Proc, img: u64, len: u64, args: u64, args_len: u64,
     if (entry < LOAD_MIN || entry >= top) { ret abi.err(abi.E_NOEXEC); }
     p.brk_base = (top + PAGE - 1) & ~(PAGE - 1);
     p.brk = p.brk_base;
-    p.nmaps = 0;
+    p.nmaps = 0; p.fixed_maps = 0;
     p.mmap_next = STACK_TOP - STACK_RESERVE - 0x1000000; # 16 MiB below the stack
     if (mmap.reserve(p, STACK_TOP - STACK_RESERVE, STACK_TOP, abi.PROT_READ | abi.PROT_WRITE) == 0) { ret abi.err(abi.E_NOMEM); }
 

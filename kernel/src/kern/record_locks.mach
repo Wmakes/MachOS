@@ -1,0 +1,143 @@
+# POSIX process-owned byte-range locks. The syscall gate serializes changes.
+use abi: sdk.abi;
+use proc: machos.kern.proc;
+use heap: machos.mm.heap;
+use file: machos.fs.file;
+use vfs: machos.fs.vfs;
+
+rec Lock {
+    next: *Lock;
+    node: u64;
+    owner: u64;
+    start: u64;
+    end: u64; # exclusive, MAX means through EOF
+    kind: u64; # 0 read, 1 write
+}
+fun destroy(item: *Lock) {
+    vfs.release(item.node::*vfs.Node);
+    heap.free(item::u64);
+}
+var locks: *Lock;
+val MAX: u64 = 0x7FFFFFFFFFFFFFFF;
+
+pub fun clear(owner: u64, node: u64) {
+    var link: **Lock = ?locks;
+    for (@link != nil) {
+        val item: *Lock = @link;
+        if (item.owner == owner && (node == 0 || item.node == node)) {
+            @link = item.next;
+            destroy(item);
+        } or { link = ?item.next; }
+    }
+}
+
+fun conflict(owner: u64, node: u64, start: u64, end: u64, kind: u64) *Lock {
+    var item: *Lock = locks;
+    for (item != nil) {
+        if (item.owner != owner && item.node == node && item.start < end && item.end > start &&
+            (kind == 1 || item.kind == 1)) { ret item; }
+        item = item.next;
+    }
+    ret nil;
+}
+
+# data = type, whence, signed start, signed length, owner.
+pub fun operate(p: *proc.Proc, h: *file.Handle, command: u64, data: *u64) u64 {
+    if (h.kind != file.NODE || h.node.kind != abi.KIND_FILE) { ret abi.err(abi.E_BADF); }
+    val kind: u64 = data[0];
+    if (command == 0 && kind == 2) { ret abi.err(abi.E_INVAL); }
+    if (kind > 2 || data[1] > 2 || command > 2) { ret abi.err(abi.E_INVAL); }
+    if (command != 0 && kind == 0 && (h.flags & abi.O_READ) == 0) { ret abi.err(abi.E_BADF); }
+    if (command != 0 && kind == 1 && (h.flags & abi.O_WRITE) == 0) { ret abi.err(abi.E_BADF); }
+    var base: u64 = 0;
+    if (data[1] == 1) { base = h.offset; }
+    if (data[1] == 2) { base = h.node.size; }
+    if (base > MAX) { ret abi.err(abi.E_INVAL); }
+    val offset: i64 = data[2]::i64;
+    if ((offset < 0 && (0u64 - data[2]) > base) || (offset >= 0 && data[2] > MAX - base)) {
+        ret abi.err(abi.E_INVAL);
+    }
+    var start: u64 = base + data[2];
+    var end: u64 = MAX;
+    val length: i64 = data[3]::i64;
+    if (length > 0) {
+        if (data[3] > MAX - start) { ret abi.err(abi.E_INVAL); }
+        end = start + data[3];
+    }
+    if (length < 0) {
+        if ((0u64 - data[3]) > start) { ret abi.err(abi.E_INVAL); }
+        end = start; start = start + data[3];
+    }
+    val node: u64 = h.node::u64;
+    val other: *Lock = conflict(p.pid, node, start, end, kind);
+    if (command == 0) {
+        if (other == nil || kind == 2) { data[0] = 2; ret 0; }
+        data[0] = other.kind; data[1] = 0; data[2] = other.start;
+        data[3] = 0; if (other.end != MAX) { data[3] = other.end - other.start; }
+        data[4] = other.owner; ret 0;
+    }
+    if (kind != 2 && other != nil) { data[4] = other.owner; ret abi.err(abi.E_AGAIN); }
+
+    # Prepare a replacement list before changing locks visible to other callers.
+    var prepared: *Lock = nil;
+    var failed: u8 = 0;
+    var item: *Lock = locks;
+    for (item != nil) {
+        if (item.owner == p.pid && item.node == node && item.start < end && item.end > start) {
+            if (item.start < start) {
+                val piece: *Lock = heap.zalloc($size_of(Lock)::u64)::*Lock;
+                if (piece == nil) { failed = 1; brk; }
+                @piece = @item; h.node.opens = h.node.opens + 1; piece.end = start; piece.next = prepared; prepared = piece;
+            }
+            if (item.end > end) {
+                val piece: *Lock = heap.zalloc($size_of(Lock)::u64)::*Lock;
+                if (piece == nil) { failed = 1; brk; }
+                @piece = @item; h.node.opens = h.node.opens + 1; piece.start = end; piece.next = prepared; prepared = piece;
+            }
+        }
+        item = item.next;
+    }
+    if (failed == 0 && kind != 2) {
+        val piece: *Lock = heap.zalloc($size_of(Lock)::u64)::*Lock;
+        if (piece == nil) { failed = 1; }
+        or {
+            piece.node = node; h.node.opens = h.node.opens + 1; piece.owner = p.pid; piece.start = start; piece.end = end;
+            piece.kind = kind; piece.next = prepared; prepared = piece;
+        }
+    }
+    if (failed != 0) {
+        for (prepared != nil) { val next: *Lock = prepared.next; destroy(prepared); prepared = next; }
+        ret abi.err(abi.E_NOMEM);
+    }
+    var link: **Lock = ?locks;
+    for (@link != nil) {
+        item = @link;
+        if (item.owner == p.pid && item.node == node && item.start < end && item.end > start) {
+            @link = item.next; destroy(item);
+        } or { link = ?item.next; }
+    }
+    for (prepared != nil) {
+        val next: *Lock = prepared.next;
+        prepared.next = locks; locks = prepared; prepared = next;
+    }
+    ret 0;
+}
+
+pub fun deadlocked(owner: u64, blocker: u64) u8 {
+    var depth: u64 = 0;
+    for (blocker != 0 && depth < proc.MAX) {
+        if (blocker == owner) { ret 1; }
+        var next: u64 = 0;
+        var index: u64 = 0;
+        for (index < proc.MAX) {
+            val t: *proc.Proc = proc.slot(index);
+            if (t.state != proc.FREE && t.state != proc.ZOMBIE &&
+                proc.process_of(t).pid == blocker && t.record_wait_owner != 0) {
+                next = t.record_wait_owner; brk;
+            }
+            index = index + 1;
+        }
+        blocker = next; depth = depth + 1;
+    }
+    ret 0;
+}

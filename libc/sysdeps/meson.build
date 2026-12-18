@@ -1,5 +1,5 @@
 sysdep_supported_options = {'posix': true, 'glibc': true}
-libc_sources += files('entry.cpp', 'sysdeps.cpp')
+libc_sources += files('entry.cpp', 'sysdeps.cpp', 'threads.cpp', 'posix.cpp', 'catalog.cpp', 'signals.cpp', 'scheduling.cpp', 'aio.cpp', 'timers.cpp', 'poll.cpp', 'fork.cpp')
 rtld_sources += files('sysdeps.cpp')
 libc_include_dirs += include_directories('include')
 rtld_include_dirs += include_directories('include')

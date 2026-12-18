@@ -110,7 +110,20 @@ pub val STACK_BOUNDS: u64 = 99; # (*low, *high): initial user stack
 pub val READDIR_LONG: u64 = 100; # (fd, index, *LongEntry), names up to 255 bytes
 pub val FUTEX_WAIT32: u64 = 101; # (*u32 word, expected u32, timeout ms or 0)
 pub val FUTEX_WAKE32: u64 = 102; # (*u32 word, how many) -> how many were woken
-pub val COUNT: u64 = 103;
+pub val MQ_OPEN: u64 = 103; # (name, length, native flags, mode, *[2]u64 attributes)
+pub val MQ_UNLINK: u64 = 104; # (name, length)
+pub val MQ_SEND: u64 = 105; # (fd, bytes, length, priority, absolute timespec or 0)
+pub val MQ_RECEIVE: u64 = 106; # (fd, bytes, capacity, *u64 priority, absolute timespec or 0)
+pub val MQ_ATTR: u64 = 107; # (fd, new flags or -1, *[4]u64 old attributes)
+pub val MQ_NOTIFY: u64 = 108; # (fd, signal, value, enabled)
+pub val POSIX_SCHED: u64 = 109; # (op, tid or 0, policy, priority, record); ops 4-8 use six scheduling words
+pub val POSIX_SIGNAL: u64 = 110; # (op, arg1, arg2, arg3, arg4)
+pub val POSIX_TIMER: u64 = 111; # (op, timer id/clock, record, record, flags)
+pub val POSIX_SEMAPHORE: u64 = 112; # (op, name/address, length, flags, *[mode,value])
+pub val FTRUNCATE: u64 = 113; # (fd, byte length)
+pub val SOCKETPAIR: u64 = 114; # (SOCK_STREAM/DGRAM with flags, *u64[2]) -> connected local endpoints
+pub val THREAD_SPAWN_ATTR: u64 = 115; # (*u64[9]: entry, stack, arg, TLS, flags, policy, priority, mask, affinity)
+pub val COUNT: u64 = 116;
 
 pub val QUEUE_ADD: u64 = 1;
 pub val QUEUE_DEL: u64 = 2;
@@ -197,7 +210,7 @@ pub val SIG_IGN: u64 = 1;
 pub val SIG_BLOCK:   u64 = 0;
 pub val SIG_UNBLOCK: u64 = 1;
 pub val SIG_SETMASK: u64 = 2;
-pub fun sigbit(sig: u64) u64 { ret 1::u64 << sig; }
+pub fun sigbit(sig: u64) u64 { if (sig == 64) { ret 1; } ret 1::u64 << sig; }
 
 # SEEK whence
 pub val SEEK_SET: u64 = 0;
@@ -206,6 +219,8 @@ pub val SEEK_END: u64 = 2;
 
 # FCNTL commands
 pub val F_DUPFD: u64 = 0; # lowest free fd >= arg
+pub val F_DUPFD_CLOEXEC: u64 = 5; # duplicate with FD_CLOEXEC atomically
+pub val F_DUP2_CLOEXEC: u64 = 6; # replace arg fd with FD_CLOEXEC atomically
 pub val F_GETFD: u64 = 1; # -> FD_CLOEXEC or 0
 pub val F_SETFD: u64 = 2;
 pub val F_GETFL: u64 = 3; # -> the O_* flags it was opened with
@@ -248,7 +263,7 @@ pub val SIGCHLD: u64 = 17;
 pub val SIGCONT: u64 = 18;
 pub val SIGSTOP: u64 = 19;
 pub val SIGTSTP: u64 = 20;
-pub val NSIG:    u64 = 32;
+pub val NSIG:    u64 = 65;
 
 # OPEN flags
 pub val O_READ:   u64 = 1;
@@ -264,6 +279,8 @@ pub val O_NONBLOCK: u64 = 512; # pipes, terminals, sockets: E_AGAIN instead of w
 # metadata handles pin an inode without permitting content reads or writes
 pub val O_METADATA: u64 = 1024;
 pub val O_METADATA_READ: u64 = 2048; # also require read authorization
+pub val O_SYNC: u64 = 4096; # flush data and metadata before a write returns
+pub val O_DSYNC: u64 = 8192; # same stronger flush, retaining the requested flag
 
 # errors, returned negated
 pub val E_NOENT:    u64 = 1;  # no such file or directory
@@ -309,6 +326,8 @@ pub val E_CONNRESET: u64 = 40;
 pub val E_NOTCONN:  u64 = 41;
 pub val E_CONNREFUSED: u64 = 42;
 pub val E_HOSTUNREACH: u64 = 43;
+pub val E_DEADLK: u64 = 47; # a detected record-lock dependency cycle
+pub val E_MSGSIZE: u64 = 46; # message exceeds the queue limit
 pub val E_CANCELED: u64 = 44; # cancelled
 pub val E_INPROGRESS: u64 = 45; # a non-blocking connect is under way
 

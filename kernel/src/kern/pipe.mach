@@ -78,9 +78,13 @@ pub fun write(p: *Pipe, buf: u64, n: u64, nb: u8) u64 {
     for (i < n) {
         if (p.readers == 0) {
             proc.send(proc.current(), abi.SIGPIPE); # nobody will ever read this
+            if (i != 0) { ret i; }
             ret abi.err(abi.E_PIPE);
         }
-        if (proc.interrupted(proc.current()) != 0) { ret abi.err(abi.E_INTR); }
+        if (proc.interrupted(proc.current()) != 0) {
+            if (i != 0) { ret i; }
+            ret abi.err(abi.E_INTR);
+        }
         if (p.count == CAP) {
             proc.wakeup(p::u64);
             if (nb != 0) {

@@ -24,3 +24,4 @@ These pages describe the current source tree. Features in development may differ
 
 - [Command reference](commands/index.md): a page for every shipped program, including command syntax and available help.
 - [Building and testing](development.md): local builds, images, focused tests, and logs.
+- [POSIX conformance development](posix-testing.md): cross-building upstream tests, guest execution, limits, and reports.
