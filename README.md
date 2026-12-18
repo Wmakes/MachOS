@@ -212,3 +212,5 @@ Batteries not included.
 
 MachOS is licensed under GNU General Public License, version 3 only. Third-party components retain their respective licences.
 
+> **Note:** MachOS is an independent project and is not affiliated with Apple Inc.
+
