@@ -2,7 +2,7 @@
 [project]
 id = "machboot"
 version = "0.9.7"
-mach = "^7"
+mach = "^8"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
 
