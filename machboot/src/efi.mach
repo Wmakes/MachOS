@@ -1,30 +1,106 @@
 # UEFI, as much as machboot uses: the system table, boot services, and the
 # protocols for text, keys, graphics, disks and files. every function
-# pointer here uses the Microsoft x64 convention, which is what this whole
-# program is compiled for. layouts follow the UEFI 2.x specification
+# pointer here uses the UEFI platform convention (win64 on x86_64).
+# layouts follow the UEFI 2.x specification
+
+# Firmware entry points use the platform ABI, unlike Mach function values.
+#[convention("platform")]
+pub def TextOutResetFn: fun(*TextOut, u8) u64;
+#[convention("platform")]
+pub def TextOutOutputFn: fun(*TextOut, *u16) u64;
+#[convention("platform")]
+pub def TextOutQueryModeFn: fun(*TextOut, u64, *u64, *u64) u64;
+#[convention("platform")]
+pub def TextOutSetModeFn: fun(*TextOut, u64) u64;
+#[convention("platform")]
+pub def TextOutSetAttrFn: fun(*TextOut, u64) u64;
+#[convention("platform")]
+pub def TextOutClearFn: fun(*TextOut) u64;
+#[convention("platform")]
+pub def TextOutSetCursorFn: fun(*TextOut, u64, u64) u64;
+#[convention("platform")]
+pub def TextOutEnableCursorFn: fun(*TextOut, u8) u64;
+#[convention("platform")]
+pub def TextInResetFn: fun(*TextIn, u8) u64;
+#[convention("platform")]
+pub def TextInReadKeyFn: fun(*TextIn, *Key) u64;
+#[convention("platform")]
+pub def RuntimeGetVariableFn: fun(*u16, *Guid, *u32, *u64, *u8) u64;
+#[convention("platform")]
+pub def RuntimeSetVariableFn: fun(*u16, *Guid, u32, u64, *u8) u64;
+#[convention("platform")]
+pub def RuntimeResetSystemFn: fun(u64, u64, u64, u64) u64;
+#[convention("platform")]
+pub def BootServicesAllocatePagesFn: fun(u64, u64, u64, *u64) u64;
+#[convention("platform")]
+pub def BootServicesFreePagesFn: fun(u64, u64) u64;
+#[convention("platform")]
+pub def BootServicesGetMemoryMapFn: fun(*u64, u64, *u64, *u64, *u32) u64;
+#[convention("platform")]
+pub def BootServicesAllocatePoolFn: fun(u64, u64, *u64) u64;
+#[convention("platform")]
+pub def BootServicesFreePoolFn: fun(u64) u64;
+#[convention("platform")]
+pub def BootServicesHandleProtocolFn: fun(u64, *Guid, *u64) u64;
+#[convention("platform")]
+pub def BootServicesLoadImageFn: fun(u64, u64, u64, u64, u64, *u64) u64;
+#[convention("platform")]
+pub def BootServicesStartImageFn: fun(u64, u64, u64) u64;
+#[convention("platform")]
+pub def BootServicesExitBootServicesFn: fun(u64, u64) u64;
+#[convention("platform")]
+pub def BootServicesStallFn: fun(u64) u64;
+#[convention("platform")]
+pub def BootServicesSetWatchdogFn: fun(u64, u64, u64, u64) u64;
+#[convention("platform")]
+pub def BootServicesLocateHandleBufferFn: fun(u64, *Guid, u64, *u64, *u64) u64;
+#[convention("platform")]
+pub def BootServicesLocateProtocolFn: fun(*Guid, u64, *u64) u64;
+#[convention("platform")]
+pub def BlockIoReadFn: fun(*BlockIo, u32, u64, u64, u64) u64;
+#[convention("platform")]
+pub def GopQueryModeFn: fun(*Gop, u32, *u64, *u64) u64;
+#[convention("platform")]
+pub def GopSetModeFn: fun(*Gop, u32) u64;
+#[convention("platform")]
+pub def RngGetRngFn: fun(*Rng, *Guid, u64, *u8) u64;
+#[convention("platform")]
+pub def SimpleFsOpenVolumeFn: fun(*SimpleFs, *u64) u64;
+#[convention("platform")]
+pub def FileOpenFn: fun(*File, *u64, *u16, u64, u64) u64;
+#[convention("platform")]
+pub def FileCloseFn: fun(*File) u64;
+#[convention("platform")]
+pub def FileDeleteFn: fun(*File) u64;
+#[convention("platform")]
+pub def FileReadFn: fun(*File, *u64, u64) u64;
+#[convention("platform")]
+pub def FileGetPosFn: fun(*File, *u64) u64;
+#[convention("platform")]
+pub def FileSetPosFn: fun(*File, u64) u64;
 
 pub rec Guid { a: u32; b: u16; c: u16; d: [8]u8; }
 
 pub rec TextMode { max_mode: i32; mode: i32; attr: i32; col: i32; row: i32; visible: u8; }
 
 pub rec TextOut {
-    reset:         fun(*TextOut, u8) u64;
-    output:        fun(*TextOut, *u16) u64;
+    reset:         TextOutResetFn;
+    output:        TextOutOutputFn;
     test:          u64;
-    query_mode:    fun(*TextOut, u64, *u64, *u64) u64;
-    set_mode:      fun(*TextOut, u64) u64;
-    set_attr:      fun(*TextOut, u64) u64;
-    clear:         fun(*TextOut) u64;
-    set_cursor:    fun(*TextOut, u64, u64) u64;
-    enable_cursor: fun(*TextOut, u8) u64;
+    query_mode:    TextOutQueryModeFn;
+    set_mode:      TextOutSetModeFn;
+    set_attr:      TextOutSetAttrFn;
+    clear:         TextOutClearFn;
+    set_cursor:    TextOutSetCursorFn;
+    enable_cursor: TextOutEnableCursorFn;
     mode:          *TextMode;
 }
 
 pub rec Key { scan: u16; ch: u16; }
 
 pub rec TextIn {
-    reset:    fun(*TextIn, u8) u64;
-    read_key: fun(*TextIn, *Key) u64;
+    reset:    TextInResetFn;
+    read_key: TextInReadKeyFn;
     wait_key: u64;
 }
 
@@ -38,22 +114,22 @@ pub rec Runtime {
     set_wakeup: u64;
     set_virtual_map: u64;
     convert_pointer: u64;
-    get_variable: fun(*u16, *Guid, *u32, *u64, *u8) u64;
+    get_variable: RuntimeGetVariableFn;
     get_next_variable: u64;
-    set_variable: fun(*u16, *Guid, u32, u64, *u8) u64;
+    set_variable: RuntimeSetVariableFn;
     next_high_mono: u64;
-    reset_system: fun(u64, u64, u64, u64) u64;
+    reset_system: RuntimeResetSystemFn;
 }
 
 pub rec BootServices {
     hdr:                  [3]u64;
     raise_tpl:            u64;
     restore_tpl:          u64;
-    allocate_pages:       fun(u64, u64, u64, *u64) u64;
-    free_pages:           fun(u64, u64) u64;
-    get_memory_map:       fun(*u64, u64, *u64, *u64, *u32) u64;
-    allocate_pool:        fun(u64, u64, *u64) u64;
-    free_pool:            fun(u64) u64;
+    allocate_pages:       BootServicesAllocatePagesFn;
+    free_pages:           BootServicesFreePagesFn;
+    get_memory_map:       BootServicesGetMemoryMapFn;
+    allocate_pool:        BootServicesAllocatePoolFn;
+    free_pool:            BootServicesFreePoolFn;
     create_event:         u64;
     set_timer:            u64;
     wait_for_event:       u64;
@@ -63,28 +139,28 @@ pub rec BootServices {
     install_pi:           u64;
     reinstall_pi:         u64;
     uninstall_pi:         u64;
-    handle_protocol:      fun(u64, *Guid, *u64) u64;
+    handle_protocol:      BootServicesHandleProtocolFn;
     reserved:             u64;
     register_notify:      u64;
     locate_handle:        u64;
     locate_device_path:   u64;
     install_config:       u64;
-    load_image:           fun(u64, u64, u64, u64, u64, *u64) u64;
-    start_image:          fun(u64, u64, u64) u64;
+    load_image:           BootServicesLoadImageFn;
+    start_image:          BootServicesStartImageFn;
     exit:                 u64;
     unload_image:         u64;
-    exit_boot_services:   fun(u64, u64) u64;
+    exit_boot_services:   BootServicesExitBootServicesFn;
     next_mono:            u64;
-    stall:                fun(u64) u64;
-    set_watchdog:         fun(u64, u64, u64, u64) u64;
+    stall:                BootServicesStallFn;
+    set_watchdog:         BootServicesSetWatchdogFn;
     connect:              u64;
     disconnect:           u64;
     open_protocol:        u64;
     close_protocol:       u64;
     open_info:            u64;
     protocols_per_handle: u64;
-    locate_handle_buffer: fun(u64, *Guid, u64, *u64, *u64) u64;
-    locate_protocol:      fun(*Guid, u64, *u64) u64;
+    locate_handle_buffer: BootServicesLocateHandleBufferFn;
+    locate_protocol:      BootServicesLocateProtocolFn;
 }
 
 pub rec SystemTable {
@@ -119,7 +195,7 @@ pub rec BlockIo {
     revision: u64;
     media:    *Media;
     reset:    u64;
-    read:     fun(*BlockIo, u32, u64, u64, u64) u64;
+    read:     BlockIoReadFn;
     write:    u64;
     flush:    u64;
 }
@@ -143,15 +219,15 @@ pub rec GopMode {
 }
 
 pub rec Gop {
-    query_mode: fun(*Gop, u32, *u64, *u64) u64;
-    set_mode:   fun(*Gop, u32) u64;
+    query_mode: GopQueryModeFn;
+    set_mode:   GopSetModeFn;
     blt:        u64;
     mode:       *GopMode;
 }
 
 pub rec Rng {
     get_info: u64;
-    get_rng:  fun(*Rng, *Guid, u64, *u8) u64;
+    get_rng:  RngGetRngFn;
 }
 
 pub rec LoadedImage {
@@ -169,18 +245,18 @@ pub rec LoadedImage {
 
 pub rec SimpleFs {
     revision:    u64;
-    open_volume: fun(*SimpleFs, *u64) u64;
+    open_volume: SimpleFsOpenVolumeFn;
 }
 
 pub rec File {
     revision: u64;
-    open:     fun(*File, *u64, *u16, u64, u64) u64;
-    close:    fun(*File) u64;
-    delete:   fun(*File) u64;
-    read:     fun(*File, *u64, u64) u64;
+    open:     FileOpenFn;
+    close:    FileCloseFn;
+    delete:   FileDeleteFn;
+    read:     FileReadFn;
     write:    u64;
-    get_pos:  fun(*File, *u64) u64;
-    set_pos:  fun(*File, u64) u64;
+    get_pos:  FileGetPosFn;
+    set_pos:  FileSetPosFn;
 }
 
 # status codes (the high bit marks an error)

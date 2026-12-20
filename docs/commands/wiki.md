@@ -37,7 +37,7 @@ wiki mpm | less
 
 ## Files
 
-`/usr/share/wiki` contains the installed topic index, rendered pages, and link lists. These files are supplied by the preinstalled `wiki` package.
+`/usr/share/wiki/index.tsv` lists shared guides from the `wiki` package. `/usr/share/wiki/index.d/` holds one index fragment per package; each package also owns its rendered topic pages and link lists under `/usr/share/wiki`.
 
 ## Exit status
 

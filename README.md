@@ -117,7 +117,7 @@ install
 
 ### Prerequisites
 
-You need the [Mach compiler](https://github.com/briar-systems/mach) (version **7.x**) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
+You need the [Mach compiler](https://github.com/briar-systems/mach) (version **8.19.2** or newer in the 8.x series) and several system utilities to build disk images, generate ISOs, and run the OS in QEMU.
 
 ### Linux
 

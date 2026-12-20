@@ -148,6 +148,21 @@ fun find_file(p: *pkg.Package, path: *u8) *pkg.File {
     ret nil;
 }
 
+# Locate a file in the complete incoming package set, independent of install order.
+# -2 means two incoming packages claim the same destination.
+fun selected_owner(path: *u8) i64 {
+    var result: i64 = -1;
+    var i: u64 = 0;
+    for (i < selected_count) {
+        if (find_file(?selected[i], path) != nil) {
+            if (result >= 0) { ret -2; }
+            result = i::i64;
+        }
+        i = i + 1;
+    }
+    ret result;
+}
+
 fun approve_unsigned(path: *u8) u8 {
     io.emsg("mpm: WARNING: unsigned package: ");
     io.err(path);
@@ -360,11 +375,20 @@ fun plan_package(p: *pkg.Package) u8 {
     for (i < p.count) {
         val f:     *pkg.File = ?p.files[i];
         val owned: i64       = owner(?f.path[0]);
+        val claim: i64 = selected_owner(?f.path[0]);
+        if (claim == -2) { ret fail("multiple packages claim the same file"); }
         if (owned >= 0 && owned != old_index) {
-            io.emsg("mpm: file belongs to another package: ");
-            io.err(?f.path[0]);
-            io.emsg("\n");
-            ret 0;
+            # Transfer only when the old owner is updated in this transaction and
+            # its new manifest releases this non-configuration file.
+            val previous: *pkg.Package = ?installed[owned::u64];
+            val replacement: i64 = find_selected(?previous.name[0]);
+            val prior: *pkg.File = find_file(previous, ?f.path[0]);
+            if (replacement < 0 || prior == nil || prior.config != 0 || find_file(?selected[replacement::u64], ?f.path[0]) != nil) {
+                io.emsg("mpm: file belongs to another package: ");
+                io.err(?f.path[0]);
+                io.emsg("\n");
+                ret 0;
+            }
         }
         if (fs.exists(?f.path[0]) != 0 && owned < 0) {
             io.emsg("mpm: WARNING: existing unowned file: ");
@@ -396,7 +420,7 @@ fun plan_package(p: *pkg.Package) u8 {
         i = 0;
         for (i < old.count) {
             val f: *pkg.File = ?old.files[i];
-            if (find_file(p, ?f.path[0]) == nil && (old.active != 0 || f.config != 0) && fs.exists(?f.path[0]) != 0) {
+            if (find_file(p, ?f.path[0]) == nil && selected_owner(?f.path[0]) < 0 && (old.active != 0 || f.config != 0) && fs.exists(?f.path[0]) != 0) {
                 if (f.config != 0)                         { ret fail("upgrade drops a configuration file; retain it in the manifest"); }
                 if (tx.add(?f.path[0], nil, 0, 0, 1) == 0) { ret 0; }
             }

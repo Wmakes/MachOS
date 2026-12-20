@@ -2,6 +2,7 @@
 """Compile repository Markdown into the offline wiki's text pages and topic index."""
 import argparse
 import re
+import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -96,7 +97,7 @@ def render(text, source, paths):
     return page, links
 
 
-def build(source, destination):
+def build(source, destination, owner_by_tool=None, package_names=None):
     source, destination = source.resolve(), destination.resolve()
     if destination == source or source in destination.parents or destination in source.parents:
         raise ValueError('wiki output must be outside the documentation source')
@@ -112,7 +113,9 @@ def build(source, destination):
             raise ValueError('wiki source must not contain symlink pages')
         paths[path.resolve()] = topic
         topics[topic] = path
-    rendered, records = {}, []
+    rendered, records = {}, {}
+    owner_by_tool = owner_by_tool or {}
+    package_names = package_names or set()
     for topic, path in sorted(topics.items()):
         text = path.read_text()
         heading = re.search(r'^# (.+)$', text, re.M)
@@ -126,9 +129,13 @@ def build(source, destination):
             summary = title
         page, links = render(text, path.resolve(), paths)
         rendered[topic] = (page, links)
-        records.append(topic + '\t' + field(title, 127) + '\t' + field(summary, 255))
-    index = '\n'.join(records) + '\n'
-    if len(index.encode()) > 131072:
+        relative = path.relative_to(source)
+        owner = owner_by_tool.get(topic, 'wiki') if relative.parent == Path('commands') else 'wiki'
+        if relative.parent != Path('commands') and topic in package_names:
+            owner = topic
+        records.setdefault(owner, []).append(topic + '\t' + field(title, 127) + '\t' + field(summary, 255))
+    indexes = {owner: '\n'.join(rows) + '\n' for owner, rows in records.items()}
+    if any(len(index.encode()) > 131072 for index in indexes.values()):
         raise ValueError('wiki index is too large')
     destination.mkdir(parents=True, exist_ok=True)
     destination.chmod(0o755)
@@ -142,8 +149,18 @@ def build(source, destination):
         if path.suffix in ('.txt', '.links') and ID.fullmatch(path.stem) and path.stem not in topics:
             path.unlink()
     target = destination / 'index.tsv'
-    target.write_text(index)
+    target.write_text(indexes.get('wiki', ''))
     target.chmod(0o644)
+    if owner_by_tool:
+        fragments = destination / 'index.d'
+        fragments.mkdir(exist_ok=True)
+        fragments.chmod(0o755)
+        for owner, index in indexes.items():
+            if owner == 'wiki':
+                continue
+            target = fragments / (owner + '.tsv')
+            target.write_text(index)
+            target.chmod(0o644)
     return len(topics)
 
 
@@ -151,9 +168,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1] / 'docs')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--stock', type=Path, help='assign command pages to stock packages')
     args = parser.parse_args()
     try:
-        build(args.source, args.output)
+        owners, packages = None, None
+        if args.stock:
+            groups = tomllib.loads(args.stock.read_text())['package']
+            owners = {tool: name for name, group in groups.items() for tool in group['tools']}
+            packages = set(groups)
+        build(args.source, args.output, owners, packages)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

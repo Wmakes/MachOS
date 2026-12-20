@@ -53,7 +53,7 @@ ROOTFS="$OUT/rootfs"
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS/bin" "$ROOTFS/boot" "$ROOTFS/boot/efi"
 cp -r root/. "$ROOTFS/"
-python3 tools/wiki.py --output "$ROOTFS/usr/share/wiki"
+python3 tools/wiki.py --stock packages/stock.toml --output "$ROOTFS/usr/share/wiki"
 cp "$BIN/"* "$ROOTFS/bin/"
 cp "$KERNEL" "$ROOTFS/boot/kernel.elf"
 cp "$MACHBOOT" "$ROOTFS/boot/BOOTX64.EFI"
@@ -70,7 +70,7 @@ chmod 0755 "$ROOTFS/bin/"*
 chmod 4755 "$ROOTFS/bin/su" "$ROOTFS/bin/passwd" "$ROOTFS/bin/se"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' kernel/mach.toml | head -1)
 python3 tools/mpm.py stock --root "$ROOTFS" --version "$VERSION" --output "$OUT/packages"
-tar --format=ustar --owner=0 --group=0 -cf "$OUT/initrd.tar" -C "$ROOTFS" .
+tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf "$OUT/initrd.tar" -C "$ROOTFS" .
 # the disk root also carries the initrd, for `install` to give new disks a
 # RAM root (the initrd itself cannot contain itself)
 cp "$OUT/initrd.tar" "$ROOTFS/boot/initrd.tar"

@@ -81,8 +81,28 @@ fun lookup(p: *u8, n: u64) u64 {
     }
     ret NONE;
 }
-fun load_index() u8 {
-    val n: u64 = read_file("/usr/share/wiki/index.tsv", ?index_data[0], 131072);
+# Read one index. A broken optional fragment is rolled back by load_index;
+# the core index remains required.
+fun topic_before(a: *u8, b: *u8) u8 {
+    var i: u64 = 0;
+    for (a[i] != 0 && b[i] != 0 && a[i] == b[i]) { i = i + 1; }
+    ret (a[i] < b[i])::u8;
+}
+fun sort_topics() {
+    var i: u64 = 1;
+    for (i < count) {
+        val item: Topic = topics[i];
+        var j: u64 = i;
+        for (j > 0 && topic_before(?item.id[0], ?topics[j - 1].id[0]) != 0) {
+            topics[j] = topics[j - 1];
+            j = j - 1;
+        }
+        topics[j] = item;
+        i = i + 1;
+    }
+}
+fun load_index_file(filename: *u8) u8 {
+    val n: u64 = read_file(filename, ?index_data[0], 131072);
     if (n == NONE || n == 0) { ret 0; }
     var i: u64 = 0;
     for (i < n) {
@@ -102,6 +122,27 @@ fun load_index() u8 {
         copy(?topics[count].summary[0], 256, ?index_data[summary], i - summary);
         count = count + 1; i = i + 1;
     }
+    ret 1;
+}
+fun load_index() u8 {
+    if (load_index_file("/usr/share/wiki/index.tsv") == 0) { ret 0; }
+    var dir: io.Dir;
+    if (io.dir_open(?dir, "/usr/share/wiki/index.d") < 0) { ret 1; }
+    fin { io.dir_close(?dir); }
+    for (io.dir_next(?dir) > 0) {
+        if (dir.len < 5 || dir.len > 67 || io.dir_kind(?dir) != io.KIND_FILE) { cnt; }
+        val stem: u64 = dir.len - 4;
+        if (safe_id(dir.name, stem) == 0 || io.eq(?dir.name[stem], 4, ".tsv", 4) == 0) { cnt; }
+        var filename: [256]u8;
+        val prefix: *u8 = "/usr/share/wiki/index.d/";
+        val length: u64 = io.len(prefix);
+        io.copy(?filename[0], prefix, length);
+        io.copy(?filename[length], dir.name, dir.len);
+        filename[length + dir.len] = 0;
+        val before: u64 = count;
+        if (load_index_file(?filename[0]) == 0) { count = before; }
+    }
+    sort_topics();
     ret 1;
 }
 fun path(id: u64, suffix: *u8, out: *u8) {

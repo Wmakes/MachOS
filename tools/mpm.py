@@ -106,6 +106,30 @@ def archive(output, manifest, entries):
                 tar.addfile(member, io.BytesIO(data))
 
 
+def wiki_files(root, package):
+    directory = root / "usr/share/wiki"
+    index = directory / ("index.tsv" if package == "wiki" else "index.d/" + package + ".tsv")
+    if not index.is_file():
+        if package == "wiki":
+            raise ValueError("missing core wiki index")
+        return []
+    rows = index.read_text().splitlines()
+    if not rows:
+        raise ValueError("empty wiki index: " + str(index))
+    result = [dict(path="/" + str(index.relative_to(root)), config=False)]
+    seen = set()
+    for row in rows:
+        fields = row.split("\t")
+        if len(fields) != 3 or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", fields[0]) or fields[0] in seen:
+            raise ValueError("invalid wiki index: " + str(index))
+        topic = fields[0]
+        seen.add(topic)
+        for suffix in (".txt", ".links"):
+            path = directory / (topic + suffix)
+            result.append(dict(path="/" + str(path.relative_to(root)), config=False))
+    return result
+
+
 def stock(root, version, output, definitions):
     groups = tomllib.loads(definitions.read_text())["package"]
     tools = [tool for group in groups.values() for tool in group["tools"]]
@@ -135,6 +159,7 @@ def stock(root, version, output, definitions):
                           + [dict(path="/etc/" + cfg, config=True) for cfg in group.get("configs", [])]
                           + [dict(path=path, config=False) for path in group.get("boot", []) if (root / path[1:]).is_file()]
                           + tree_files
+                          + wiki_files(root, name)
                           + ([dict(path="/" + str(p.relative_to(root)), config=False)
                               for p in sorted((root / "usr/share/licenses").rglob("*")) if p.is_file()]
                              if group.get("licenses", False) else []))
