@@ -1,7 +1,7 @@
 # machboot: the MachOS boot loader, for UEFI and legacy BIOS.
 [project]
 id = "machboot"
-version = "0.9.7"
+version = "0.9.8"
 mach = "^8"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
