@@ -163,6 +163,8 @@ pub rec Proc {
     cwd:       [512]u8;
     cwd_len:   u64;
     name:      [32]u8;
+    exe_path:  [512]u8;
+    exe_len:   u64;
     name_len:  u64;
     leader:    *Proc;  # a thread: its process; nil: it is a process (its first thread)
     fsbase:    u64;    # the FS base it runs with

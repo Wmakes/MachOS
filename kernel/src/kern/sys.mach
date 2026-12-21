@@ -229,6 +229,9 @@ fun set_name(p: *proc.Proc, full: *u8, n: u64) {
     if (k > 31) { k = 31; }
     mem.copy((?p.name[0])::u64, (?full[b])::u64, k);
     p.name_len = k;
+    mem.copy((?p.exe_path[0])::u64, full::u64, n);
+    p.exe_path[n] = 0;
+    p.exe_len = n;
     events.begin("start \0");
     events.dec(p.pid);
     events.char(32);
@@ -277,7 +280,8 @@ fun spawn(parent: *proc.Proc, nd: *vfs.Node, full: *u8, full_len: u64,
     } or {
         c.session = c.pid;
     }
-    if (group == abi.NEW_GROUP) { c.group = c.pid; }
+    if (group == abi.NEW_SESSION) { c.session = c.pid; c.group = c.pid; }
+    or (group == abi.NEW_GROUP) { c.group = c.pid; }
     or (group == 0 && parent != nil) { c.group = parent.group; }
     or (group == 0) { c.group = c.pid; }
     or { c.group = group; }
@@ -461,6 +465,8 @@ fun sys_fork() u64 {
         ret e(abi.E_NOMEM);
     }
     c.ppid = p.pid;
+    c.exe_len = p.exe_len;
+    mem.copy((?c.exe_path[0])::u64, (?p.exe_path[0])::u64, p.exe_len + 1);
     c.affinity = proc.current_thread().affinity;
     c.group = p.group;
     c.session = p.session;
@@ -1342,6 +1348,14 @@ fun sys_fdpath(h: u64, buf: u64, len: u64) u64 {
     if (ok(buf, k, 1) == 0) { ret e(abi.E_FAULT); }
     mem.copy(buf, (?p[0])::u64, k);
     ret n;
+}
+
+fun sys_exepath(buf: u64, capacity: u64) u64 {
+    val p: *proc.Proc = cur();
+    if (capacity <= p.exe_len) { ret e(abi.E_RANGE); }
+    if (ok(buf, p.exe_len + 1, 1) == 0) { ret e(abi.E_FAULT); }
+    mem.copy(buf, (?p.exe_path[0])::u64, p.exe_len + 1);
+    ret p.exe_len;
 }
 
 # CLOCK: CLOCK_REALTIME or CLOCK_MONOTONIC, in seconds and nanoseconds
@@ -2747,6 +2761,7 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.PREAD)   { ret sys_pread(a, b, c, d, 0); }
     if (n == abi.PWRITE)  { ret sys_pread(a, b, c, d, 1); }
     if (n == abi.FDPATH)  { ret sys_fdpath(a, b, c); }
+    if (n == abi.EXEPATH) { ret sys_exepath(a, b); }
     if (n == abi.SOCKET)  { ret sys_socket(a, b, c); }
     if (n == abi.BIND)    { ret sys_bind(a, b, c); }
     if (n == abi.CONNECT) { ret sys_connect(a, b, c); }

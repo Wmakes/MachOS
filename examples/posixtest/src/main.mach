@@ -348,7 +348,8 @@ fun big_files() {
     sys.close(h);
 }
 
-var kids: [300]u64;
+# More attempts than the kernel's 1536 process slots, including init and the shell.
+var kids: [1600]u64;
 
 fun limits() {
     var inf: abi.Info;
@@ -356,7 +357,7 @@ fun limits() {
     # fork until the process table is full: an error, not a crash
     var n: u64 = 0;
     var last: u64 = 0;
-    for (n < 300) {
+    for (n < 1600) {
         val pid: u64 = sys.fork();
         if (pid == 0) {
             for { sys.sleep(1000); }

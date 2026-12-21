@@ -123,7 +123,8 @@ pub val POSIX_SEMAPHORE: u64 = 112; # (op, name/address, length, flags, *[mode,v
 pub val FTRUNCATE: u64 = 113; # (fd, byte length)
 pub val SOCKETPAIR: u64 = 114; # (SOCK_STREAM/DGRAM with flags, *u64[2]) -> connected local endpoints
 pub val THREAD_SPAWN_ATTR: u64 = 115; # (*u64[9]: entry, stack, arg, TLS, flags, policy, priority, mask, affinity)
-pub val COUNT: u64 = 116;
+pub val EXEPATH: u64 = 116; # (buf, capacity) -> path length, with NUL stored when capacity permits
+pub val COUNT: u64 = 117;
 
 pub val QUEUE_ADD: u64 = 1;
 pub val QUEUE_DEL: u64 = 2;
@@ -404,9 +405,10 @@ pub val MAX_HANDLES: u64 = 256;
 # the child's fd i (FD_NONE: closed) for fds 0-9, and the rest are closed.
 # env is its environment, "NAME=value" strings each ending in NUL (env_len
 # bytes in all; the SDK fills in the caller's own when it is nil).
-# `group`: 0 = the parent's, NEW_GROUP = the child leads a new one,
-# otherwise join that group
+# `group`: 0 = the parent's, NEW_GROUP = a new group,
+# NEW_SESSION = a new session and group, otherwise join that group
 pub val NEW_GROUP: u64 = 0xFFFFFFFFFFFFFFFF;
+pub val NEW_SESSION: u64 = 0xFFFFFFFFFFFFFFFE;
 
 pub val SPAWN_FDS: u64 = 10;
 pub val FD_NONE: u64 = 0xFFFFFFFFFFFFFFFF;
