@@ -18,8 +18,10 @@ pub val U:   u64 = 4;       # user accessible
 pub val PWT: u64 = 8;       # write-through
 pub val PCD: u64 = 16;      # cache disable
 pub val PS:  u64 = 0x80;    # 2 MiB page at the pd level
+pub val D:   u64 = 0x40; # hardware dirty bit
 pub val G:   u64 = 0x100;   # global: survives cr3 reloads
 pub val NX:  u64 = 0x8000000000000000;
+pub val SHARED: u64 = 0x400; # software bit: retain physical sharing across fork
 pub val COW: u64 = 0x200;   # software bit: shared after fork, copy on write
 
 pub val USER_END: u64 = 0x0000800000000000; # first address past the lower half
@@ -329,7 +331,7 @@ fun fork_level(src: u64, dst: u64, level: u64, base: u64) u8 {
                 if (fork_level(e[i] & ADDR, dst, level - 1, va) == 0) { ret 0; }
             } or {
                 var ent: u64 = e[i];
-                if ((ent & (W | COW)) != 0) {
+                if ((ent & SHARED) == 0 && (ent & (W | COW)) != 0) {
                     ent = (ent & ~W) | COW; # both sides copy on their first write
                     e[i] = ent;
                 }
@@ -367,4 +369,22 @@ pub fun kernel_phys(va: u64) u64 {
     val e: u64 = lookup(kernel_pml4, va);
     if ((e & P) == 0) { ret 0; }
     ret (e & ADDR) + (va & (PAGE - 1));
+}
+
+# Visit resident user leaves without scanning unused virtual-address holes.
+fun fold_level(table: u64, level: u64, base: u64, context: u64, visit: fun(u64, u64, u64) u64) u64 {
+    val entries: *u64 = tab(table); var i: u64 = 0; var result: u64 = 0;
+    for (i < 512) {
+        if (level == 3 && i >= 256) { brk; }
+        val address: u64 = base | (i << (12 + 9 * level));
+        if ((entries[i] & P) != 0) {
+            if (level != 0) { result = result + fold_level(entries[i] & ADDR, level - 1, address, context, visit); }
+            or { result = result + visit(context, address, entries[i]); }
+        }
+        i = i + 1;
+    }
+    ret result;
+}
+pub fun fold_user_pages(pml4: u64, context: u64, visit: fun(u64, u64, u64) u64) u64 {
+    ret fold_level(pml4, 3, 0, context, visit);
 }

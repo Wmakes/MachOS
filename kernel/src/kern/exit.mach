@@ -1,3 +1,5 @@
+use sysv_shm: machos.kern.sysv_shm;
+use record_locks: machos.kern.record_locks;
 # the end of every process: release its fds, then let proc tear it down.
 # the status is what waitpid reports (exit_with / killed_by make one)
 
@@ -7,6 +9,8 @@ use kprint: machos.kern.kprint;
 use proc:   machos.kern.proc;
 use file:   machos.fs.file;
 use fs_lock: machos.kern.fs_lock;
+use semaphore: machos.kern.semaphore;
+use mmap: machos.kern.mmap;
 
 pub fun exit_with(code: u64) { do_exit((code & 0xFF) << 8); }
 pub fun killed_by(sig: u64) { do_exit(sig & 0x7F); }
@@ -16,6 +20,10 @@ pub fun do_exit(status: u64) {
     fs_lock.acquire();
     val p: *proc.Proc = proc.current();
     proc.release_resources(p);
+    semaphore.clear(p.pid);
+    record_locks.clear(p.pid, 0);
+    mmap.release_backings(p);
+    sysv_shm.collect();
     var i: u64 = 0;
     for (i < abi.MAX_HANDLES) {
         if (p.handles[i] != 0) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check wiki text rendering, navigation, and the installed data contract."""
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 import wiki
@@ -57,6 +58,31 @@ echo '**literal** [link](other.md)'
                 wiki.build(source, Path(directory) / 'output')
             with self.assertRaises(ValueError):
                 wiki.build(source, source / 'output')
+
+    def test_stock_package_indexes_cover_every_page_once(self):
+        root = Path(__file__).resolve().parents[1]
+        groups = tomllib.loads((root / 'packages/stock.toml').read_text())['package']
+        owners = {tool: name for name, group in groups.items() for tool in group['tools']}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'wiki'
+            count = wiki.build(root / 'docs', output, owners, set(groups))
+            indexes = [output / 'index.tsv', *sorted((output / 'index.d').glob('*.tsv'))]
+            claims = {}
+            for index in indexes:
+                package = 'wiki' if index.name == 'index.tsv' else index.stem
+                for row in index.read_text().splitlines():
+                    topic = row.split('\t', 1)[0]
+                    self.assertNotIn(topic, claims)
+                    claims[topic] = package
+                    self.assertTrue((output / (topic + '.txt')).is_file())
+                    self.assertTrue((output / (topic + '.links')).is_file())
+            self.assertEqual(len(claims), count)
+            self.assertEqual(claims['mpm'], 'machos-base')
+            self.assertEqual(claims['ls'], 'coreutils')
+            self.assertEqual(claims['wiki'], 'wiki')
+            self.assertEqual(claims['home'], 'wiki')
+            self.assertEqual(claims['machos-kernel'], 'machos-kernel')
+            self.assertEqual(claims['coreutils'], 'coreutils')
 
     def test_repository_manual_installs_complete_and_readable(self):
         source = Path(__file__).resolve().parents[1] / 'docs'

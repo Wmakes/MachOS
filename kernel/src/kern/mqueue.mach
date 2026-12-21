@@ -1,0 +1,196 @@
+# POSIX named message queues. All operations hold the scheduler lock.
+# Open file handles keep an unlinked queue alive; messages are priority ordered.
+use abi: sdk.abi;
+use heap: machos.mm.heap;
+use mem: machos.kern.mem;
+use proc: machos.kern.proc;
+use clock: machos.kern.clock;
+use apic: machos.arch.x86_64.apic;
+
+pub rec Notification { next: *Notification; id: u64; owner: u64; signal: u64; value: u64; ready: u64; threaded: u8; waiter: u64; }
+var next_notification: u64 = 0;
+pub rec Message { next: *Message; length: u64; priority: u64; }
+pub rec Queue {
+    name: [256]u8;
+    length: u64;
+    linked: u8;
+    references: u64;
+    uid: u64;
+    gid: u64;
+    mode: u64;
+    maxmsg: u64;
+    msgsize: u64;
+    count: u64;
+    first: *Message;
+    notification: *Notification;
+}
+var queues: [64]*Queue;
+var allocated: u64 = 0;
+val MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+
+fun same(q: *Queue, name: *u8, length: u64) u8 {
+    if (q.length != length) { ret 0; }
+    var i: u64 = 0;
+    for (i < length) { if (q.name[i] != name[i]) { ret 0; } i = i + 1; }
+    ret 1;
+}
+
+pub fun valid_name(name: *u8, length: u64) u64 {
+    if (length < 2 || name[0] != 47) { ret abi.err(abi.E_INVAL); }
+    if (length > 255) { ret abi.err(abi.E_NAMETOOLONG); }
+    var i: u64 = 1;
+    for (i < length) {
+        if (name[i] == 47 || name[i] == 0) { ret abi.err(abi.E_ACCES); }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+pub fun open(name: *u8, length: u64, flags: u64, mode: u64, maxmsg: u64, size: u64, out: **Queue) u64 {
+    val check: u64 = valid_name(name, length);
+    if (abi.is_err(check) != 0) { ret check; }
+    var free: u64 = 64;
+    var i: u64 = 0;
+    for (i < 64) {
+        val q: *Queue = queues[i];
+        if (q == nil) { if (free == 64) { free = i; } }
+        or (q.linked != 0 && same(q, name, length) != 0) {
+            if ((flags & (abi.O_CREATE | abi.O_EXCL)) == (abi.O_CREATE | abi.O_EXCL)) { ret abi.err(abi.E_EXIST); }
+            val p: *proc.Proc = proc.current();
+            var bits: u64 = q.mode & 7;
+            if (p.euid == q.uid) { bits = (q.mode >> 6) & 7; }
+            or (p.egid == q.gid) { bits = (q.mode >> 3) & 7; }
+            if (p.euid != 0 && (((flags & abi.O_READ) != 0 && (bits & 4) == 0) || ((flags & abi.O_WRITE) != 0 && (bits & 2) == 0))) { ret abi.err(abi.E_ACCES); }
+            q.references = q.references + 1;
+            @out = q;
+            ret 0;
+        }
+        i = i + 1;
+    }
+    if ((flags & abi.O_CREATE) == 0) { ret abi.err(abi.E_NOENT); }
+    if (maxmsg == 0 || maxmsg > 1024 || size == 0 || size > 65536 || maxmsg > MEMORY_LIMIT / size) { ret abi.err(abi.E_INVAL); }
+    if (free == 64) { ret abi.err(abi.E_NOSPC); }
+    val q: *Queue = heap.zalloc($size_of(Queue)::u64)::*Queue;
+    if (q == nil) { ret abi.err(abi.E_NOMEM); }
+    mem.copy((?q.name[0])::u64, name::u64, length);
+    q.length = length; q.linked = 1; q.references = 1;
+    q.uid = proc.current().euid; q.gid = proc.current().egid;
+    q.mode = mode & ~proc.current().umask & 0x1FF;
+    q.maxmsg = maxmsg; q.msgsize = size;
+    queues[free] = q; @out = q;
+    ret 0;
+}
+
+fun maybe_free(q: *Queue) {
+    if (q.linked != 0 || q.references != 0) { ret; }
+    var m: *Message = q.first;
+    for (m != nil) {
+        val next: *Message = m.next;
+        allocated = allocated - $size_of(Message)::u64 - m.length;
+        heap.free(m::u64); m = next;
+    }
+    var i: u64 = 0;
+    for (i < 64) { if (queues[i] == q) { queues[i] = nil; } i = i + 1; }
+    heap.free(q::u64);
+}
+pub fun close(q: *Queue) { q.references = q.references - 1; maybe_free(q); }
+pub fun unlink(name: *u8, length: u64) u64 {
+    val check: u64 = valid_name(name, length);
+    if (abi.is_err(check) != 0) { ret check; }
+    var i: u64 = 0;
+    for (i < 64) {
+        val q: *Queue = queues[i];
+        if (q != nil && q.linked != 0 && same(q, name, length) != 0) {
+            if (proc.current().euid != 0 && proc.current().euid != q.uid) { ret abi.err(abi.E_ACCES); }
+            q.linked = 0; maybe_free(q); ret 0;
+        }
+        i = i + 1;
+    }
+    ret abi.err(abi.E_NOENT);
+}
+
+# absolute realtime deadline in nanoseconds, 0 means no deadline
+fun wait(q: *Queue, nonblock: u8, until: u64, channel: u64) u64 {
+    if (nonblock != 0) { ret abi.err(abi.E_AGAIN); }
+    if (proc.interrupted(proc.current()) != 0) { ret abi.err(abi.E_INTR); }
+    if (until == 0) { proc.sleep_on(channel); }
+    or {
+        val now: u64 = clock.real_ns();
+        if (now >= until) { ret abi.err(abi.E_TIMEDOUT); }
+        proc.sleep_on_for(channel, (until - now) / (1000000000 / apic.HZ) + 1);
+    }
+    ret 0;
+}
+
+pub fun send(q: *Queue, buffer: u64, length: u64, priority: u64, nonblock: u8, until: u64) u64 {
+    if (priority >= 32768) { ret abi.err(abi.E_INVAL); }
+    if (length > q.msgsize) { ret abi.err(abi.E_MSGSIZE); }
+    for (q.count >= q.maxmsg) {
+        val r: u64 = wait(q, nonblock, until, q::u64 + 8);
+        if (abi.is_err(r) != 0) { ret r; }
+    }
+    val size: u64 = $size_of(Message)::u64 + length;
+    if (allocated > MEMORY_LIMIT - size) { ret abi.err(abi.E_NOSPC); }
+    val m: *Message = heap.alloc(size)::*Message;
+    if (m == nil) { ret abi.err(abi.E_NOMEM); }
+    allocated = allocated + size;
+    m.length = length; m.priority = priority; m.next = nil;
+    mem.copy(m::u64 + $size_of(Message)::u64, buffer, length);
+    var at: **Message = ?q.first;
+    for (@at != nil && (@at).priority >= priority) { at = ?(@at).next; }
+    m.next = @at; @at = m;
+    val empty: u8 = (q.count == 0)::u8;
+    q.count = q.count + 1;
+    if (empty != 0 && q.notification != nil && proc.channel_waiting(q::u64) == 0) {
+        val n: *Notification = q.notification;
+        q.notification = nil;
+        n.ready = 1;
+        val target: *proc.Proc = proc.find(n.owner);
+        if (target != nil && n.signal != 0) { proc.send_info(target, n.signal, proc.current().pid, proc.current().euid, n.value, 0xFFFFFFFFFFFFFFFD); }
+        proc.wakeup(n::u64);
+    }
+    proc.wakeup(q::u64);
+    ret 0;
+}
+
+pub fun receive(q: *Queue, buffer: u64, capacity: u64, priority: *u64, nonblock: u8, until: u64) u64 {
+    if (capacity < q.msgsize) { ret abi.err(abi.E_MSGSIZE); }
+    for (q.count == 0) {
+        val r: u64 = wait(q, nonblock, until, q::u64);
+        if (abi.is_err(r) != 0) { ret r; }
+    }
+    val m: *Message = q.first;
+    val n: u64 = m.length;
+    mem.copy(buffer, m::u64 + $size_of(Message)::u64, n);
+    @priority = m.priority;
+    q.first = m.next; q.count = q.count - 1;
+    allocated = allocated - $size_of(Message)::u64 - n;
+    heap.free(m::u64);
+    proc.wakeup(q::u64 + 8);
+    ret n;
+}
+
+pub fun cancel(q: *Queue, n: *Notification, owner: u64) {
+    if (n == nil || n.ready != 0 || (owner != 0 && n.owner != owner)) { ret; }
+    if (q.notification == n) { q.notification = nil; }
+    n.ready = 2; proc.wakeup(n::u64);
+}
+pub fun notify(q: *Queue, n: *Notification, signal: u64, value: u64) u64 {
+    if (signal >= abi.NSIG) { ret abi.err(abi.E_INVAL); }
+    if (q.notification != nil) { ret abi.err(abi.E_BUSY); }
+    next_notification = next_notification + 1; n.id = next_notification;
+    n.owner = proc.current().pid; n.signal = signal; n.value = value; n.ready = 0;
+    q.notification = n;
+    ret 0;
+}
+pub fun wait_notification(n: *Notification) u64 {
+    if (n == nil || n.threaded == 0 || n.owner != proc.current().pid) { ret abi.err(abi.E_INVAL); }
+    if (n.waiter != 0 && n.waiter != proc.current_thread().pid) { ret abi.err(abi.E_BUSY); }
+    n.waiter = proc.current_thread().pid;
+    for (n.ready == 0) {
+        if (proc.interrupted(proc.current()) != 0) { n.waiter = 0; ret abi.err(abi.E_INTR); }
+        proc.sleep_on(n::u64);
+    }
+    if (n.ready == 2) { ret abi.err(abi.E_CANCELED); }
+    ret 0;
+}

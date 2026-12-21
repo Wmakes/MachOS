@@ -1,6 +1,8 @@
 # handles: what a process's handle numbers point at. one Handle can be
 # shared by several processes (spawn passes them down); `refs` counts them
 
+use local: machos.kern.local_socket;
+use mqueue: machos.kern.mqueue;
 use socket: machos.net.socket;
 use netio:  machos.net.io;
 use abi:    sdk.abi;
@@ -18,6 +20,8 @@ use parts:  machos.fs.parts;
 use events: machos.kern.events;
 use work: machos.kern.work;
 
+pub val LOCAL_SOCKET: u64 = 7;
+pub val MQUEUE: u64 = 6;
 pub val NODE:   u64 = 1;
 pub val PIPE_R: u64 = 2;
 pub val PIPE_W: u64 = 3;
@@ -29,6 +33,7 @@ pub rec Handle {
     node:   *vfs.Node;
     pipe:   *pipe.Pipe;
     sock:   *socket.Sock;
+    local:  *local.Endpoint;
     queue:  u64;
     offset: u64;
     flags:  u64; # abi.O_*
@@ -69,6 +74,13 @@ pub fun open_queue(q: u64) *Handle {
     ret h;
 }
 
+pub fun open_mqueue(q: *mqueue.Queue, flags: u64) *Handle {
+    val h: *Handle = new(MQUEUE);
+    if (h == nil) { ret nil; }
+    h.queue = q::u64; h.flags = flags;
+    ret h;
+}
+
 # a handle on socket s
 pub fun open_socket(s: *socket.Sock) *Handle {
     val h: *Handle = new(SOCK);
@@ -76,6 +88,13 @@ pub fun open_socket(s: *socket.Sock) *Handle {
     h.sock = s;
     h.flags = abi.O_READ | abi.O_WRITE;
     ret h;
+}
+
+pub fun local_pair(kind: u64, a: **Handle, b: **Handle) u8 {
+    val left: *Handle = new(LOCAL_SOCKET); val right: *Handle = new(LOCAL_SOCKET);
+    if (left == nil || right == nil) { heap.free(left::u64); heap.free(right::u64); ret 0; }
+    if (local.pair(kind, ?left.local, ?right.local) == 0) { heap.free(left::u64); heap.free(right::u64); ret 0; }
+    left.flags = abi.O_READ | abi.O_WRITE; right.flags = left.flags; @a = left; @b = right; ret 1;
 }
 
 pub fun pipe_ends(p: *pipe.Pipe, r: **Handle, w: **Handle) u8 {
@@ -112,6 +131,12 @@ pub fun close(h: *Handle) {
         }
         vfs.release(h.node);
     }
+    or (h.kind == MQUEUE) {
+        var n: *mqueue.Notification = h.offset::*mqueue.Notification;
+        for (n != nil) { val next: *mqueue.Notification = n.next; mqueue.cancel(h.queue::*mqueue.Queue, n, 0); heap.free(n::u64); n = next; }
+        mqueue.close(h.queue::*mqueue.Queue);
+    }
+    or (h.kind == LOCAL_SOCKET) { local.close(h.local); }
     or (h.kind == PIPE_R) { pipe.close_reader(h.pipe); }
     or (h.kind == QUEUE) { heap.free(h.queue); }
     or (h.kind == SOCK) {
@@ -181,6 +206,7 @@ fun console_read(t: u64, buf: u64, n: u64) u64 {
 # `buf` must already be checked to be writable user memory
 pub fun read(h: *Handle, buf: u64, n: u64) u64 {
     if ((h.flags & abi.O_READ) == 0) { ret abi.err(abi.E_BADF); }
+    if (h.kind == LOCAL_SOCKET) { ret local.read(h.local, buf, n, ((h.flags & abi.O_NONBLOCK) != 0)::u8); }
     if (h.kind == PIPE_R) { ret pipe.read(h.pipe, buf, n, ((h.flags & abi.O_NONBLOCK) != 0)::u8); }
     if (h.kind == SOCK) {
         var ip: u32 = 0;
@@ -213,12 +239,16 @@ pub fun read(h: *Handle, buf: u64, n: u64) u64 {
         ret 0;
     }
     val k: u64 = vfs.read(nd, h.offset, buf, n);
-    if (abi.is_err(k) == 0) { h.offset = h.offset + k; }
+    if (abi.is_err(k) == 0) {
+        h.offset = h.offset + k;
+        if ((h.flags & (abi.O_SYNC | abi.O_DSYNC)) != 0 && blk.sync() == 0) { ret abi.err(abi.E_IO); }
+    }
     ret k;
 }
 
 pub fun write(h: *Handle, buf: u64, n: u64) u64 {
     if ((h.flags & abi.O_WRITE) == 0) { ret abi.err(abi.E_BADF); }
+    if (h.kind == LOCAL_SOCKET) { ret local.write(h.local, buf, n, ((h.flags & abi.O_NONBLOCK) != 0)::u8); }
     if (h.kind == PIPE_W) { ret pipe.write(h.pipe, buf, n, ((h.flags & abi.O_NONBLOCK) != 0)::u8); }
     if (h.kind == SOCK) { ret netio.send(h.sock, buf::*u8, n, 0, 0); }
     if (h.kind != NODE) { ret abi.err(abi.E_BADF); }

@@ -93,6 +93,12 @@ def prepare():
         patch = source / 'subprojects/packagefiles' / name
         if name != 'mlibc' and patch.is_dir():
             shutil.copytree(patch, dest, dirs_exist_ok=True)
+    compatibility = ROOT / 'libc/mlibc-posix-compat.patch'
+    applied = subprocess.run(['git', '-C', source, 'apply', '--reverse', '--check', compatibility],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if applied.returncode:
+        run(['git', '-C', source, 'apply', '--check', compatibility])
+        run(['git', '-C', source, 'apply', compatibility])
     port = source / 'sysdeps/machos'
     shutil.copytree(ROOT / 'libc/sysdeps', port, dirs_exist_ok=True)
     generate_abi(port / 'include/machos')
@@ -136,8 +142,8 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 [built-in options]
-c_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__', '-idirafter@COMPILER_HEADERS@']
-cpp_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__', '-idirafter@COMPILER_HEADERS@']
+c_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__linux', '-Ulinux', '-U__gnu_linux__', '-idirafter@COMPILER_HEADERS@']
+cpp_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__linux', '-Ulinux', '-U__gnu_linux__', '-idirafter@COMPILER_HEADERS@']
 '''.replace('@COMPILER_HEADERS@', compiler_headers).replace('@CC@', repr(CC)).replace('@CXX@', repr(CXX)))
     directory = output / 'build'
     setup = ['meson', 'setup', directory, source, '--cross-file', cross,
@@ -146,7 +152,7 @@ cpp_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__',
              '-Duse_freestnd_hdrs=enabled', '-Dposix_option=enabled',
              '-Dlinux_option=disabled', '-Dglibc_option=enabled', '-Dbsd_option=disabled',
              '--wrap-mode=nodownload']
-    compile_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__gnu_linux__', '-idirafter' + compiler_headers]
+    compile_args = ['-fno-stack-protector', '-fno-pie', '-D__machos__=1', '-U__linux__', '-U__linux', '-Ulinux', '-U__gnu_linux__', '-idirafter' + compiler_headers]
     setup += ['-Dc_args=' + repr(compile_args), '-Dcpp_args=' + repr(compile_args)]
     if (directory / 'build.ninja').exists():
         setup.append('--reconfigure')
@@ -181,7 +187,7 @@ def build_cxx(profile, sysroot):
         run(['git', '-C', source, 'apply', patch])
     directory = OUT / profile / 'cxx-build'
     resources = subprocess.check_output([CC, '-print-file-name=include'], text=True).strip()
-    flags = f'-ffreestanding -fno-stack-protector -fno-pie -D__machos__=1 -U__linux__ -U__gnu_linux__ -nostdinc -isystem {sysroot}/usr/include -isystem {resources}'
+    flags = f'-ffreestanding -fno-stack-protector -fno-pie -D__machos__=1 -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -nostdinc -isystem {sysroot}/usr/include -isystem {resources}'
     run(['cmake', '--fresh', '-S', source / 'runtimes', '-B', directory, '-G', 'Ninja',
          '-DCMAKE_SYSTEM_NAME=MachOS', '-DCMAKE_SYSTEM_PROCESSOR=x86_64',
          '-DCMAKE_MODULE_PATH=' + str(ROOT / 'libc/cmake'),

@@ -1,0 +1,178 @@
+# POSIX timers belong to a process, are not inherited across fork, and are
+# removed on exec/exit. All access (including tick and signal consumption)
+# holds the scheduler's global kernel lock.
+use abi: sdk.abi;
+use proc: machos.kern.proc;
+use clock: machos.kern.clock;
+use apic: machos.arch.x86_64.apic;
+use heap: machos.mm.heap;
+
+rec Timer {
+    next: *Timer;
+    id: u64;
+    owner: u64;
+    clock_id: u64;
+    thread: u64;
+    notify: u64; # 0 signal, 1 none, 2 libc callback worker
+    signal: u64;
+    value: u64;
+    deadline: u64;
+    interval: u64;
+    relative: u8;
+    pending: u8;
+    missed: u64;
+    last_overrun: u64;
+    sequence: u64;
+}
+var head: *Timer;
+var next_id: u64 = 1;
+fun channel() u64 { ret (?next_id)::u64; }
+fun lookup(id: u64) *Timer {
+    var t: *Timer = head;
+    for (t != nil) { if (t.id == id) { ret t; } t = t.next; }
+    ret nil;
+}
+fun owned(id: u64) *Timer {
+    val t: *Timer = lookup(id);
+    if (t == nil || t.owner != proc.current().pid) { ret nil; }
+    ret t;
+}
+fun now(t: *Timer) u64 {
+    if (t.clock_id == 0 && t.relative == 0) { ret clock.real_ns(); }
+    if (t.clock_id <= 1) { ret clock.mono_ns(); }
+    val p: *proc.Proc = proc.find(t.owner);
+    if (p == nil) { ret 0; }
+    if (t.clock_id == 2) { ret p.cpu_ticks * (1000000000 / apic.HZ); }
+    var thread: *proc.Proc = nil; var i: u64 = 0;
+    for (i < proc.MAX) {
+        val candidate: *proc.Proc = proc.slot(i);
+        if (candidate.pid == t.thread && candidate.state != proc.FREE && proc.process_of(candidate) == p) { thread = candidate; brk; }
+        i = i + 1;
+    }
+    if (thread == nil) { ret 0; }
+    ret thread.thread_cpu_ticks * (1000000000 / apic.HZ);
+}
+fun consumed(id: u64) {
+    val t: *Timer = lookup(id);
+    if (t != nil) {
+        t.pending = 0;
+        t.last_overrun = t.missed;
+        if (t.last_overrun > 0x7FFFFFFF) { t.last_overrun = 0x7FFFFFFF; }
+        t.missed = 0;
+    }
+}
+fun tick() {
+    var at: **Timer = ?head;
+    for (@at != nil) {
+        val t: *Timer = @at;
+        val p: *proc.Proc = proc.find(t.owner);
+        if (p == nil || p.state == proc.ZOMBIE) {
+            @at = t.next; heap.free(t::u64); proc.wakeup(channel()); cnt;
+        }
+        if (t.deadline != 0) {
+            val current: u64 = now(t);
+            if (current >= t.deadline) {
+                var count: u64 = 1;
+                if (t.interval != 0) {
+                    count = count + (current - t.deadline) / t.interval;
+                    val left: u64 = t.interval - ((current - t.deadline) % t.interval);
+                    t.deadline = 0xFFFFFFFFFFFFFFFF;
+                    if (left <= 0xFFFFFFFFFFFFFFFF - current) { t.deadline = current + left; }
+                } or { t.deadline = 0; }
+                if (t.notify == 2) {
+                    t.sequence = t.sequence + count;
+                    proc.wakeup(channel());
+                } or (t.notify == 0) {
+                    if (count > 0x7FFFFFFF - t.missed) { t.missed = 0x7FFFFFFF; }
+                    or { t.missed = t.missed + count; }
+                }
+            }
+        }
+        if (t.notify == 0 && t.pending == 0 && t.missed != 0) {
+            val result: u64 = proc.send_timer(p, t.signal, t.value, t.id);
+            if (result == 0) { t.pending = 1; t.missed = t.missed - 1; }
+            or (result == 1) { t.missed = 0; }
+        }
+        at = ?t.next;
+    }
+}
+pub fun create(clock_id: u64, notify: u64, signal: u64, value: u64) u64 {
+    if (clock_id > 3 || notify > 3 || (notify == 0 && (signal == 0 || signal >= abi.NSIG))) { ret abi.err(abi.E_INVAL); }
+    val p: *proc.Proc = proc.current();
+    var n: u64 = 0; var scan: *Timer = head;
+    for (scan != nil) { if (scan.owner == p.pid) { n = n + 1; } scan = scan.next; }
+    if (n >= 32 || next_id >= 0x7FFFFFFFFFFFFFFF) { ret abi.err(abi.E_AGAIN); }
+    val t: *Timer = heap.zalloc($size_of(Timer)::u64)::*Timer;
+    if (t == nil) { ret abi.err(abi.E_AGAIN); }
+    t.id = next_id; next_id = next_id + 1;
+    t.owner = p.pid; t.thread = proc.current_thread().pid; t.clock_id = clock_id;
+    t.notify = notify; t.signal = signal; t.value = value;
+    if (notify == 3) { t.notify = 0; t.signal = abi.SIGALRM; t.value = t.id; }
+    t.next = head; head = t;
+    proc.set_timer_hooks(tick, consumed);
+    ret t.id;
+}
+fun snapshot(t: *Timer, output: *[4]u64) {
+    var left: u64 = 0; val current: u64 = now(t);
+    if (t.deadline > current) { left = t.deadline - current; }
+    (@output)[0] = t.interval / 1000000000; (@output)[1] = t.interval % 1000000000;
+    (@output)[2] = left / 1000000000; (@output)[3] = left % 1000000000;
+}
+pub fun get(id: u64, output: *[4]u64) u64 {
+    val t: *Timer = owned(id); if (t == nil) { ret abi.err(abi.E_INVAL); }
+    snapshot(t, output); ret 0;
+}
+pub fun set(id: u64, flags: u64, input: *[4]u64, output: *[4]u64) u64 {
+    val t: *Timer = owned(id); if (t == nil || flags > 1) { ret abi.err(abi.E_INVAL); }
+    var i: u64 = 0;
+    for (i < 4) {
+        if ((@input)[i]::i64 < 0 || (@input)[i + 1] >= 1000000000 || (@input)[i] > (0xFFFFFFFFFFFFFFFF - (@input)[i + 1]) / 1000000000) { ret abi.err(abi.E_INVAL); }
+        i = i + 2;
+    }
+    val interval: u64 = (@input)[0] * 1000000000 + (@input)[1];
+    val value: u64 = (@input)[2] * 1000000000 + (@input)[3];
+    # Relative realtime timers measure elapsed time and ignore wall-clock edits.
+    val previous: u8 = t.relative;
+    t.relative = (flags == 0)::u8;
+    val current: u64 = now(t);
+    t.relative = previous;
+    if (flags == 0 && value > 0xFFFFFFFFFFFFFFFF - current) { ret abi.err(abi.E_INVAL); }
+    snapshot(t, output);
+    t.relative = (flags == 0)::u8; t.interval = interval; t.deadline = 0;
+    if (value != 0) { t.deadline = value; if (flags == 0) { t.deadline = current + value; } }
+    ret 0;
+}
+pub fun remove(id: u64) u64 {
+    if (owned(id) == nil) { ret abi.err(abi.E_INVAL); }
+    var at: **Timer = ?head;
+    for (@at != nil) {
+        val t: *Timer = @at;
+        if (t.id == id) { @at = t.next; heap.free(t::u64); proc.wakeup(channel()); ret 0; }
+        at = ?t.next;
+    }
+    ret abi.err(abi.E_INVAL);
+}
+pub fun clear(pid: u64) {
+    var at: **Timer = ?head;
+    for (@at != nil) {
+        val t: *Timer = @at;
+        if (t.owner == pid) { @at = t.next; heap.free(t::u64); }
+        or { at = ?t.next; }
+    }
+    proc.wakeup(channel());
+}
+pub fun overrun(id: u64) u64 {
+    val t: *Timer = owned(id); if (t == nil) { ret abi.err(abi.E_INVAL); }
+    ret t.last_overrun;
+}
+pub fun wait(id: u64, sequence: u64) u64 {
+    for {
+        # Re-lookup after sleeping: another thread may delete the timer.
+        val t: *Timer = owned(id);
+        if (t == nil || t.notify != 2) { ret abi.err(abi.E_INVAL); }
+        if (t.sequence != sequence) { ret t.sequence; }
+        if (proc.interrupted(proc.current()) != 0) { ret abi.err(abi.E_INTR); }
+        proc.sleep_on(channel());
+    }
+    ret abi.err(abi.E_INVAL);
+}

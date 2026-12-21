@@ -1,12 +1,16 @@
+use sysv_shm: machos.kern.sysv_shm;
+use record_locks: machos.kern.record_locks;
 # system calls (numbers and records in abi/sys.mach). every user pointer is
 # checked against the caller's page tables before the kernel touches it
 
+use mqueue: machos.kern.mqueue;
 use queue:  machos.kern.queue;
 use tcp:    machos.net.tcp;
 use socket: machos.net.socket;
 use netio:  machos.net.io;
 use net:    machos.net.net;
 use events: machos.kern.events;
+use local: machos.kern.local_socket;
 use abi:    sdk.abi;
 use idt:    machos.arch.x86_64.idt;
 use apic:   machos.arch.x86_64.apic;
@@ -24,6 +28,8 @@ use vfs:    machos.fs.vfs;
 use file:   machos.fs.file;
 use blk:    machos.fs.blk;
 use clock:  machos.kern.clock;
+use timers: machos.kern.timers;
+use semaphore: machos.kern.semaphore;
 use mount:  machos.fs.mount;
 use parts:  machos.fs.parts;
 use dsk:    machos.dev.disk;
@@ -95,7 +101,8 @@ pub fun cleanup_thread(t: *proc.Proc) {
 
 fun pin_call(n: u64, fd: u64) {
     if (n != abi.READ && n != abi.WRITE && n != abi.CONNECT && n != abi.SENDTO &&
-        n != abi.RECVFROM && n != abi.RECVMSG && n != abi.ACCEPT && n != abi.QUEUE_WAIT) { ret; }
+        n != abi.RECVFROM && n != abi.RECVMSG && n != abi.ACCEPT && n != abi.QUEUE_WAIT &&
+        n != abi.MQ_SEND && n != abi.MQ_RECEIVE && n != abi.MQ_NOTIFY) { ret; }
     val h: *file.Handle = handle(fd);
     if (h == nil) { ret; }
     if (h.kind == file.NODE && (h.node.kind != abi.KIND_DEV || h.node.dev >= vfs.DEV_DISK)) { ret; }
@@ -126,15 +133,15 @@ fun filesystem_call(n: u64, fd: u64, flags: u64) u8 {
         val f: *file.Handle = handle(fd);
         ret (f != nil && f.kind == file.NODE && (f.node.kind != abi.KIND_DEV || f.node.dev >= vfs.DEV_DISK))::u8;
     }
-    if (n == abi.MMAP) { ret (((flags >> 8) & abi.MAP_ANONYMOUS) == 0)::u8; }
-    ret (n == abi.OPEN || n == abi.CLOSE || n == abi.SPAWN || n == abi.EXECVE ||
+    if (n == abi.MMAP) { ret (((flags >> 8) & abi.MAP_ANONYMOUS) == 0 || ((flags >> 8) & abi.MAP_FIXED) != 0)::u8; }
+    ret (n == abi.OPEN || n == abi.CLOSE || n == abi.SPAWN || n == abi.EXECVE || n == abi.FORK ||
          n == abi.READDIR || n == abi.READDIR_LONG || n == abi.STAT || n == abi.FSTAT ||
          n == abi.MKDIR || n == abi.REMOVE || n == abi.CHDIR || n == abi.GETCWD ||
          n == abi.RENAME || n == abi.SEEK || n == abi.SYNC || n == abi.MOUNT ||
          n == abi.UMOUNT || n == abi.MOUNTS || n == abi.REBOOT || n == abi.DUP ||
          n == abi.DUP2 || n == abi.FCNTL || n == abi.CHMOD || n == abi.CHOWN ||
          n == abi.ACCESS || n == abi.FDPATH || n == abi.SYMLINK || n == abi.FCHMOD ||
-         n == abi.PUBLICATION_CAPABILITIES)::u8;
+         n == abi.PUBLICATION_CAPABILITIES || n == abi.MUNMAP || (n == abi.THREAD_EXIT && fd == 1) || n == abi.FTRUNCATE)::u8;
 }
 
 fun ok(va: u64, n: u64, write: u8) u8 {
@@ -203,7 +210,7 @@ fun handle(h: u64) *file.Handle {
 fun install_from(h: *file.Handle, from: u64) u64 {
     val p: *proc.Proc = cur();
     var i: u64 = from;
-    for (i < abi.MAX_HANDLES) {
+    for (i < p.nofile_soft) {
         if (p.handles[i] == 0) {
             p.handles[i] = h::u64;
             p.fdflags[i] = 0;
@@ -222,6 +229,9 @@ fun set_name(p: *proc.Proc, full: *u8, n: u64) {
     if (k > 31) { k = 31; }
     mem.copy((?p.name[0])::u64, (?full[b])::u64, k);
     p.name_len = k;
+    mem.copy((?p.exe_path[0])::u64, full::u64, n);
+    p.exe_path[n] = 0;
+    p.exe_len = n;
     events.begin("start \0");
     events.dec(p.pid);
     events.char(32);
@@ -247,6 +257,10 @@ fun spawn(parent: *proc.Proc, nd: *vfs.Node, full: *u8, full_len: u64,
         c.euid = parent.euid;
         c.egid = parent.egid;
         c.umask = parent.umask;
+        c.nofile_soft = parent.nofile_soft; c.nofile_hard = parent.nofile_hard;
+        c.memlock_soft = parent.memlock_soft; c.memlock_hard = parent.memlock_hard;
+        c.data_soft = parent.data_soft; c.data_hard = parent.data_hard;
+        c.virtual_soft = parent.virtual_soft; c.virtual_hard = parent.virtual_hard;
         c.ppid = parent.pid;
         mem.copy((?c.cwd[0])::u64, (?parent.cwd[0])::u64, parent.cwd_len);
         c.cwd_len = parent.cwd_len;
@@ -266,7 +280,8 @@ fun spawn(parent: *proc.Proc, nd: *vfs.Node, full: *u8, full_len: u64,
     } or {
         c.session = c.pid;
     }
-    if (group == abi.NEW_GROUP) { c.group = c.pid; }
+    if (group == abi.NEW_SESSION) { c.session = c.pid; c.group = c.pid; }
+    or (group == abi.NEW_GROUP) { c.group = c.pid; }
     or (group == 0 && parent != nil) { c.group = parent.group; }
     or (group == 0) { c.group = c.pid; }
     or { c.group = group; }
@@ -409,7 +424,7 @@ fun sys_wait(pid: u64, status: u64, flags: u64) u64 {
         var i: u64 = 0;
         for (i < proc.MAX) {
             val c: *proc.Proc = proc.slot(i);
-            if (c.state != proc.FREE && c.ppid == p.pid && (pid == abi.ANY_CHILD || c.pid == pid)) {
+            if (c.state != proc.FREE && c.ppid == p.pid && (pid == abi.ANY_CHILD || c.pid == pid || (pid == 0 && c.group == p.group) || (pid::i64 < -1 && c.group == 0 - pid))) {
                 any = 1;
                 if (c.state == proc.STOPPED && c.report_stop != 0 && (flags & abi.WUNTRACED) != 0) {
                     c.report_stop = 0;
@@ -418,6 +433,8 @@ fun sys_wait(pid: u64, status: u64, flags: u64) u64 {
                 }
                 if (c.state == proc.ZOMBIE) {
                     val got: u64 = c.pid;
+                    p.child_user_ticks = p.child_user_ticks + c.user_ticks + c.child_user_ticks;
+                    p.child_system_ticks = p.child_system_ticks + c.system_ticks + c.child_system_ticks;
                     if (status != 0) { @(status::*u64) = c.exit_code; }
                     proc.reap(c);
                     ret got;
@@ -448,6 +465,8 @@ fun sys_fork() u64 {
         ret e(abi.E_NOMEM);
     }
     c.ppid = p.pid;
+    c.exe_len = p.exe_len;
+    mem.copy((?c.exe_path[0])::u64, (?p.exe_path[0])::u64, p.exe_len + 1);
     c.affinity = proc.current_thread().affinity;
     c.group = p.group;
     c.session = p.session;
@@ -456,21 +475,31 @@ fun sys_fork() u64 {
     c.euid = p.euid;
     c.egid = p.egid;
     c.umask = p.umask;
-    c.sig_mask = p.sig_mask;
+    c.nofile_soft = p.nofile_soft; c.nofile_hard = p.nofile_hard;
+    c.memlock_soft = p.memlock_soft; c.memlock_hard = p.memlock_hard;
+        c.data_soft = p.data_soft; c.data_hard = p.data_hard;
+        c.virtual_soft = p.virtual_soft; c.virtual_hard = p.virtual_hard; c.virtual_bytes = p.virtual_bytes;
+    c.sig_mask = proc.current_thread().sig_mask;
+    proc.inherit_scheduling(c, proc.current_thread());
     c.restorer = p.restorer;
     var sg: u64 = 0;
     for (sg < abi.NSIG) {
         c.sig_handler[sg] = p.sig_handler[sg];
         c.sig_hmask[sg] = p.sig_hmask[sg];
+        c.sig_flags[sg] = p.sig_flags[sg]; c.sig_dispatch[sg] = p.sig_dispatch[sg];
         sg = sg + 1;
     }
     c.brk = p.brk;
     c.brk_base = p.brk_base;
-    c.mmap_next = p.mmap_next;
+    c.mmap_next = p.mmap_next; c.fixed_maps = p.fixed_maps;
     if (mmap.copy_regions(c, p) == 0) {
         vmm.free_space(c.pml4);
         proc.reap(c);
         ret e(abi.E_NOMEM);
+    }
+    val sem_copy: u64 = semaphore.fork(p.pid, c.pid);
+    if (abi.is_err(sem_copy) != 0) {
+        vmm.free_space(c.pml4); proc.reap(c); ret sem_copy;
     }
     c.pages = p.pages;
     mem.copy((?c.cwd[0])::u64, (?p.cwd[0])::u64, p.cwd_len);
@@ -562,6 +591,8 @@ fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
     val p: *proc.Proc = cur();
     val old: u64 = p.pml4;
     val old_pages: u64 = p.pages;
+    val old_maps: *proc.Region = p.maps; val old_nmaps: u64 = p.nmaps; val old_maps_cap: u64 = p.maps_cap;
+    val old_brk: u64 = p.brk; val old_brk_base: u64 = p.brk_base; val old_mmap_next: u64 = p.mmap_next; val old_fixed_maps: u8 = p.fixed_maps; val old_virtual_bytes: u64 = p.virtual_bytes;
     val fresh: u64 = vmm.new_space();
     if (fresh == 0) {
         heap.free(args);
@@ -573,11 +604,15 @@ fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
     vfs.set_cred(p.euid, p.egid);
     p.pml4 = fresh;
     p.pages = 0;
+    p.maps = nil; p.maps_cap = 0; p.nmaps = 0; p.virtual_bytes = 0;
     var st: exec.Start;
     r = exec.load(p, nd, ?full[0], n, args, args_len, env, env_len, ?st);
     heap.free(args);
     heap.free(env);
     if (abi.is_err(r) != 0) {
+        mmap.release_backings(p); heap.free(p.maps::u64);
+        p.maps = old_maps; p.maps_cap = old_maps_cap; p.nmaps = old_nmaps;
+        p.brk = old_brk; p.brk_base = old_brk_base; p.mmap_next = old_mmap_next; p.fixed_maps = old_fixed_maps; p.virtual_bytes = old_virtual_bytes;
         p.pml4 = old;
         p.pages = old_pages;
         vmm.free_space(fresh);
@@ -585,19 +620,26 @@ fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
         proc.resume_siblings();
         ret r;
     }
+    mmap.release_regions(old_maps, old_nmaps); heap.free(old_maps::u64);
     # the other threads ran in the old program: they end with it
     proc.end_other_threads();
+    proc.remove_process_scope(proc.current_thread());
+    timers.clear(p.pid);
+    semaphore.clear(p.pid);
     proc.current_thread().fsbase = 0;
     cpu.wrmsr(0xC0000100, 0);
     cpu.set_cr3(fresh);
     vmm.free_space(old);
+    sysv_shm.collect();
     set_name(p, ?full[0], n);
     setid(p, nd);
     vfs.release(nd);
     var i: u64 = 0;
     for (i < abi.MAX_HANDLES) {
         if (p.handles[i] != 0 && (p.fdflags[i] & abi.FD_CLOEXEC::u8) != 0) {
-            file.close(p.handles[i]::*file.Handle);
+            val closing: *file.Handle = p.handles[i]::*file.Handle;
+            if (closing.kind == file.NODE) { record_locks.clear(p.pid, closing.node::u64); }
+            file.close(closing);
             p.handles[i] = 0;
             p.fdflags[i] = 0;
         }
@@ -610,6 +652,10 @@ fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
         if (p.sig_handler[sg] > 1) { p.sig_handler[sg] = abi.SIG_DFL; }
         sg = sg + 1;
     }
+    p.lock_future = 0;
+    proc.current_thread().sig_alt_address = 0;
+    proc.current_thread().sig_alt_size = 0;
+    proc.current_thread().sig_alt_onstack = 0;
     p.alarm_at = 0;
     # start over: the frame now returns into the new program
     val f: *idt.Frame = call_frame;
@@ -675,6 +721,11 @@ fun sys_open(pva: u64, plen: u64, flags: u64, mode: u64) u64 {
 fun sys_close(h: u64) u64 {
     val f: *file.Handle = handle(h);
     if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind == file.MQUEUE) {
+        var notification: *mqueue.Notification = f.offset::*mqueue.Notification;
+        for (notification != nil) { mqueue.cancel(f.queue::*mqueue.Queue, notification, cur().pid); notification = notification.next; }
+    }
+    if (f.kind == file.NODE) { record_locks.clear(cur().pid, f.node::u64); }
     cur().handles[h] = 0;
     cur().fdflags[h] = 0;
     file.close(f);
@@ -900,16 +951,17 @@ fun sys_getcwd(buf: u64, len: u64) u64 {
     ret p.cwd_len;
 }
 
-fun sys_pipe(out: u64) u64 {
+fun sys_pipe(out: u64, socket_kind: u64) u64 {
     if (ok(out, 16, 1) == 0) { ret e(abi.E_FAULT); }
-    val pp: *pipe.Pipe = pipe.new();
-    if (pp == nil) { ret e(abi.E_NOMEM); }
+    var pp: *pipe.Pipe = nil;
+    if (socket_kind == 0) { pp = pipe.new(); if (pp == nil) { ret e(abi.E_NOMEM); } }
     var r: *file.Handle = nil;
     var w: *file.Handle = nil;
-    if (file.pipe_ends(pp, ?r, ?w) == 0) {
-        pipe.close_reader(pp);
-        pipe.close_writer(pp);
-        ret e(abi.E_NOMEM);
+    if (socket_kind != 0) {
+        if (file.local_pair(socket_kind & ~(abi.SOCK_NONBLOCK | abi.SOCK_CLOEXEC), ?r, ?w) == 0) { ret e(abi.E_NOMEM); }
+        if ((socket_kind & abi.SOCK_NONBLOCK) != 0) { r.flags = r.flags | abi.O_NONBLOCK; w.flags = w.flags | abi.O_NONBLOCK; }
+    } or {
+        if (file.pipe_ends(pp, ?r, ?w) == 0) { pipe.close_reader(pp); pipe.close_writer(pp); ret e(abi.E_NOMEM); }
     }
     val ri: u64 = install(r);
     if (abi.is_err(ri) != 0) {
@@ -924,6 +976,7 @@ fun sys_pipe(out: u64) u64 {
         file.close(w);
         ret wi;
     }
+    if ((socket_kind & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[ri] = abi.FD_CLOEXEC::u8; cur().fdflags[wi] = abi.FD_CLOEXEC::u8; }
     val o: *u64 = out::*u64;
     o[0] = ri;
     o[1] = wi;
@@ -997,7 +1050,7 @@ fun sys_kill(pid: u64, sig: u64) u64 {
         if (p == nil || p.state == proc.ZOMBIE) { ret e(abi.E_SRCH); }
         if (p.pid == 1 && sig != 0) { ret e(abi.E_PERM); }
         if (may_signal(me, p) == 0) { ret e(abi.E_PERM); }
-        if (sig != 0) { proc.send(p, sig); }
+        if (sig != 0) { proc.send_info(p, sig, me.pid, me.euid, 0, 0); }
         ret 0;
     }
     var found: u64 = 0;
@@ -1007,7 +1060,7 @@ fun sys_kill(pid: u64, sig: u64) u64 {
         if (p.state != proc.FREE && p.state != proc.ZOMBIE && p.pid != 1 && p.leader == nil) {
             if (((group == 1 && p != me) || (group != 1 && p.group == group)) && may_signal(me, p) != 0) {
                 found = found + 1;
-                if (sig != 0) { proc.send(p, sig); }
+                if (sig != 0) { proc.send_info(p, sig, me.pid, me.euid, 0, 0); }
             }
         }
         i = i + 1;
@@ -1022,15 +1075,16 @@ fun sys_sigaction(sig: u64, handler: u64, restorer: u64, mask: u64) u64 {
     val p: *proc.Proc = cur();
     val old: u64 = p.sig_handler[sig];
     p.sig_handler[sig] = handler;
+    p.sig_dispatch[sig] = 0; p.sig_flags[sig] = 0;
     p.sig_hmask[sig] = mask;
     if (restorer != 0) { p.restorer = restorer; }
     # ignoring a signal drops it if it waits
-    if (handler == abi.SIG_IGN) { p.sig_pending = p.sig_pending & ~abi.sigbit(sig); }
+    if (handler == abi.SIG_IGN) { p.process_signals.sig_pending = p.process_signals.sig_pending & ~abi.sigbit(sig); }
     ret old;
 }
 
 fun sys_sigprocmask(how: u64, set: u64) u64 {
-    val p: *proc.Proc = cur();
+    val p: *proc.Proc = proc.current_thread();
     val old: u64 = p.sig_mask;
     if (how == abi.SIG_BLOCK) { p.sig_mask = old | set; }
     or (how == abi.SIG_UNBLOCK) { p.sig_mask = old & ~set; }
@@ -1088,9 +1142,13 @@ fun sys_sbrk(n: u64) u64 {
     val limit: u64 = low - mmap.GAP; # below automatic and fixed mappings
     if (old > limit || n > limit - old) { ret e(abi.E_NOMEM); }
     var va: u64 = (old + 4095) & ~4095::u64;
+    val first: u64 = va;
     val end: u64 = old + n;
+    val rounded: u64 = (end + 4095) & ~4095u64;
+    if (mmap.data_budget(p, rounded - first, 0, 0) == 0) { ret e(abi.E_NOMEM); }
+    if (mmap.budget(p, rounded - first, 0) == 0) { ret e(abi.E_NOMEM); }
     for (va < end) {
-        if (exec.map_user_page(p, va, vmm.W | vmm.NX) == 0) { ret e(abi.E_NOMEM); }
+        if (exec.map_user_page(p, va, vmm.W | vmm.NX) == 0) { mmap.rollback_direct(p, first, va); ret e(abi.E_NOMEM); }
         va = va + 4096;
     }
     p.brk = end;
@@ -1245,7 +1303,8 @@ fun sys_tcsetattr(h: u64, in: u64) u64 {
 fun sys_seek(h: u64, off: u64, whence: u64) u64 {
     val f: *file.Handle = handle(h);
     if (f == nil) { ret e(abi.E_BADF); }
-    if (f.kind != file.NODE) { ret e(abi.E_INVAL); } # pipes cannot seek (ESPIPE)
+    if (f.kind != file.NODE) { ret e(abi.E_SPIPE); }
+    if (f.node.kind == abi.KIND_DEV && (vfs.tty_of(f.node.dev) != 0xFF || f.node.dev == vfs.DEV_EVENTS)) { ret e(abi.E_SPIPE); }
     var base: u64 = 0;
     if (whence == abi.SEEK_CUR) { base = f.offset; }
     or (whence == abi.SEEK_END) { base = f.node.size; }
@@ -1291,12 +1350,31 @@ fun sys_fdpath(h: u64, buf: u64, len: u64) u64 {
     ret n;
 }
 
+fun sys_exepath(buf: u64, capacity: u64) u64 {
+    val p: *proc.Proc = cur();
+    if (capacity <= p.exe_len) { ret e(abi.E_RANGE); }
+    if (ok(buf, p.exe_len + 1, 1) == 0) { ret e(abi.E_FAULT); }
+    mem.copy(buf, (?p.exe_path[0])::u64, p.exe_len + 1);
+    ret p.exe_len;
+}
+
 # CLOCK: CLOCK_REALTIME or CLOCK_MONOTONIC, in seconds and nanoseconds
-fun sys_clock(id: u64, out: u64) u64 {
+fun sys_clock(id: u64, out: u64, target: u64) u64 {
     if (ok(out, $size_of(abi.Timespec)::u64, 1) == 0) { ret e(abi.E_FAULT); }
     var ns: u64 = 0;
     if (id == abi.CLOCK_REALTIME) { ns = clock.real_ns(); }
     or (id == abi.CLOCK_MONOTONIC) { ns = clock.mono_ns(); }
+    or (id == 2 || id == 3) {
+        var owner: *proc.Proc = cur();
+        if (id == 3) { owner = proc.current_thread(); }
+        if (target != 0) { if (id == 2) { owner = proc.find(target); } or { owner = posix_thread(target); } }
+        if (owner == nil || owner.state == proc.FREE || owner.state == proc.ZOMBIE) { ret e(abi.E_SRCH); }
+        val process: *proc.Proc = proc.process_of(owner);
+        if (cur().euid != 0 && cur().euid != process.uid && cur().euid != process.euid) { ret e(abi.E_PERM); }
+        var ticks: u64 = owner.cpu_ticks;
+        if (id == 3) { ticks = owner.thread_cpu_ticks; }
+        ns = ticks * (1000000000 / apic.HZ);
+    }
     or { ret e(abi.E_INVAL); }
     val ts: *abi.Timespec = out::*abi.Timespec;
     ts.sec = ns / 1000000000;
@@ -1476,6 +1554,12 @@ fun sys_setsockopt(h: u64, opt: u64, v: u64) u64 {
 }
 
 fun sys_getsockopt(h: u64, opt: u64) u64 {
+    val local_handle: *file.Handle = handle(h);
+    if (local_handle != nil && local_handle.kind == file.LOCAL_SOCKET) {
+        if (opt == abi.SO_SNDBUF || opt == abi.SO_RCVBUF) { ret local.CAPACITY; }
+        if (opt == abi.SO_ERROR) { ret 0; }
+        ret e(abi.E_NOTSUP);
+    }
     val s: *socket.Sock = sock_of(h);
     if (s == nil) { ret e(abi.E_BADF); }
     if (opt == abi.SO_RCVTIMEO) { ret s.timeout; }
@@ -1534,6 +1618,8 @@ fun sys_accept(h: u64, va: u64, flags: u64) u64 {
 }
 
 fun sys_shutdown(h: u64, how: u64) u64 {
+    val local_handle: *file.Handle = handle(h);
+    if (local_handle != nil && local_handle.kind == file.LOCAL_SOCKET) { ret local.shutdown(local_handle.local, how); }
     val s: *socket.Sock = sock_of(h);
     if (s == nil) { ret e(abi.E_BADF); }
     if (s.kind != socket.TCP) { ret e(abi.E_NOTSUP); }
@@ -1609,7 +1695,7 @@ fun sys_queue_wait(qh: u64, out: u64, max: u64, ms: u64) u64 {
 
 # --- threads ------------------------------------------------------------------
 
-fun sys_thread_spawn(rip: u64, rsp: u64, arg: u64, fsbase: u64, tid_word: u64) u64 {
+fun sys_thread_spawn(rip: u64, rsp: u64, arg: u64, fsbase: u64, tid_word: u64, attrs: *u64) u64 {
     if (rip >= 0x800000000000 || rsp >= 0x800000000000 || fsbase >= 0x800000000000) { ret e(abi.E_INVAL); }
     if (tid_word != 0 && ok(tid_word, 8, 1) == 0) { ret e(abi.E_FAULT); }
     val p: *proc.Proc = cur();
@@ -1617,18 +1703,51 @@ fun sys_thread_spawn(rip: u64, rsp: u64, arg: u64, fsbase: u64, tid_word: u64) u
     if (t == nil) { ret e(abi.E_AGAIN); }
     t.fsbase = fsbase;
     t.clear_tid = tid_word;
+    if (attrs != nil) {
+        if ((attrs[4] & 1) != 0) { apply_scheduling(t, attrs[5], attrs[6], attrs[9], attrs[10], attrs[11], attrs[12]); }
+        if ((attrs[4] & 2) != 0) { t.sig_mask = attrs[7] & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP)); }
+        if ((attrs[4] & 4) != 0) { t.affinity = attrs[8]; }
+        if ((attrs[4] & 16) != 0) { proc.add_process_scope(t, ((attrs[4] & 1) == 0)::u8); }
+    }
     proc.start(t, rip, rsp, arg, 0, 0);
     ret t.pid;
 }
 
-fun sys_thread_exit() u64 {
+fun sys_thread_exit(run_exit_handlers: u64, stack: u64, size: u64, completion: u64) u64 {
     val t: *proc.Proc = proc.current_thread();
+    val p: *proc.Proc = cur();
+    val live: u64 = proc.thread_count(p);
+    # The initial pthread may already have exited and parked its leader slot.
+    # When the last live pthread exits, use normal process resource teardown.
+    if (live == 1 || (live == 2 && t != p && p.state == proc.BLOCKED && p.chan == 0xFFFFFFFFFFFFFFFF)) {
+        if (run_exit_handlers == 1) { ret 1; }
+        exit.exit_with(0);
+    }
+
     if (t.clear_tid != 0 && ok(t.clear_tid, 8, 1) != 0) {
         @(t.clear_tid::*u64) = 0;
         proc.futex_wake(cur(), t.clear_tid, 0xFFFFFFFF);
     }
+    if (run_exit_handlers == 1 && size != 0) { mmap.munmap(p, stack, size); }
+    if (run_exit_handlers == 1 && completion != 0 && ok(completion, 8, 1) != 0) {
+        @(completion::*u64) = 0;
+        proc.futex_wake(p, futex_key(completion), 0xFFFFFFFF);
+    }
+    # Scheduling away must not hold the filesystem gate.
+    if (run_exit_handlers == 1) { fs_lock.release(); }
     proc.thread_exit();
+    if (run_exit_handlers == 1) { fs_lock.acquire(); }
     ret 0;
+}
+
+# Shared futexes use the physical word as their key, including its offset.
+# Private keys remain scoped to the process and preserve the existing ABI.
+fun futex_key(addr: u64) u64 {
+    val entry: u64 = vmm.lookup(cur().pml4, addr);
+    if ((entry & (vmm.P | vmm.SHARED)) == (vmm.P | vmm.SHARED)) {
+        ret 0x8000000000000000 | (entry & 0x000FFFFFFFFFF000) | (addr & 4095);
+    }
+    ret addr;
 }
 
 fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
@@ -1643,7 +1762,9 @@ fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
         if (ms > (0xFFFFFFFFFFFFFFFF - 999) / apic.HZ) { ret e(abi.E_INVAL); }
         t = (ms * apic.HZ + 999) / 1000 + 1;
     }
-    if (proc.futex_wait(addr, t) != 0) { ret e(abi.E_TIMEDOUT); }
+    # A signal queued before this syscall cannot wake a future sleeper.
+    if (proc.interrupted(cur()) != 0) { ret e(abi.E_INTR); }
+    if (proc.futex_wait(futex_key(addr), t) != 0) { ret e(abi.E_TIMEDOUT); }
     if (proc.interrupted(cur()) != 0) { ret e(abi.E_INTR); }
     ret 0;
 }
@@ -1653,7 +1774,12 @@ fun sys_dup2(h: u64, to: u64) u64 {
     if (f == nil || to >= abi.MAX_HANDLES) { ret e(abi.E_BADF); }
     if (h == to) { ret to; }
     val p: *proc.Proc = cur();
-    if (p.handles[to] != 0) { file.close(p.handles[to]::*file.Handle); }
+    if (to >= p.nofile_soft) { ret e(abi.E_BADF); }
+    if (p.handles[to] != 0) {
+        val closing: *file.Handle = p.handles[to]::*file.Handle;
+        if (closing.kind == file.NODE) { record_locks.clear(p.pid, closing.node::u64); }
+        file.close(closing);
+    }
     p.handles[to] = file.dup(f)::u64;
     p.fdflags[to] = 0;
     ret to;
@@ -1663,10 +1789,42 @@ fun sys_fcntl(h: u64, cmd: u64, arg: u64) u64 {
     val f: *file.Handle = handle(h);
     if (f == nil) { ret e(abi.E_BADF); }
     val p: *proc.Proc = cur();
-    if (cmd == abi.F_DUPFD) {
-        if (arg >= abi.MAX_HANDLES) { ret e(abi.E_INVAL); }
+    if (cmd >= 20 && cmd <= 22) {
+        if (ok(arg, 40, 1) == 0) { ret e(abi.E_FAULT); }
+        var data: [5]u64;
+        mem.copy((?data[0])::u64, arg, 40);
+        val held: *file.Handle = file.dup(f);
+        fin { file.close(held); }
+        var result: u64 = record_locks.operate(p, held, cmd - 20, ?data[0]);
+        val waiter: *proc.Proc = proc.current_thread();
+        fin { waiter.record_wait_owner = 0; }
+        for (cmd == 22 && result == e(abi.E_AGAIN)) {
+            if (record_locks.deadlocked(p.pid, data[4]) != 0) { ret e(abi.E_DEADLK); }
+            waiter.record_wait_owner = data[4];
+            fs_lock.release();
+            proc.sleep_ticks(1);
+            fs_lock.acquire();
+            if (proc.interrupted(p) != 0) { ret e(abi.E_INTR); }
+            result = record_locks.operate(p, held, cmd - 20, ?data[0]);
+        }
+        if (abi.is_err(result) != 0) { ret result; }
+        if (cmd == 20) {
+            if (ok(arg, 40, 1) == 0) { ret e(abi.E_FAULT); }
+            mem.copy(arg, (?data[0])::u64, 40);
+        }
+        ret 0;
+    }
+    if (cmd == abi.F_DUP2_CLOEXEC) {
+        if (h == arg) { ret e(abi.E_INVAL); }
+        val result: u64 = sys_dup2(h, arg);
+        if (abi.is_err(result) == 0) { p.fdflags[result] = abi.FD_CLOEXEC::u8; }
+        ret result;
+    }
+    if (cmd == abi.F_DUPFD || cmd == abi.F_DUPFD_CLOEXEC) {
+        if (arg >= p.nofile_soft) { ret e(abi.E_INVAL); }
         val r: u64 = install_from(file.dup(f), arg);
         if (abi.is_err(r) != 0) { file.close(f); }
+        or (cmd == abi.F_DUPFD_CLOEXEC) { p.fdflags[r] = abi.FD_CLOEXEC::u8; }
         ret r;
     }
     if (cmd == abi.F_GETFD) { ret p.fdflags[h]::u64; }
@@ -1691,14 +1849,17 @@ fun sys_fstat(h: u64, out: u64) u64 {
     if (f.kind == file.NODE) {
         fill_stat(f.node, st);
     } or {
+        mem.fill(st::u64, 0, $size_of(abi.Stat)::u64);
+        st.mode = 0o600;
         st.kind = abi.KIND_PIPE;
-        if (f.kind == file.SOCK) { st.kind = abi.KIND_SOCKET; }
+        if (f.kind == file.SOCK || f.kind == file.LOCAL_SOCKET) { st.kind = abi.KIND_SOCKET; }
         st.size = 0;
         st.mtime = 0;
         st.sector = 0;
         st.rdev = 0;
         st.dev = 0;
-        st.ino = f.pipe::u64;
+        st.ino = f.identity;
+        if (f.kind == file.PIPE_R || f.kind == file.PIPE_W) { st.ino = f.pipe::u64; }
         st.nlink = 1;
     }
     ret 0;
@@ -1814,6 +1975,565 @@ fun sys_affinity(set: u64, words: u64, capacity: u64, required: u64) u64 {
     ret 0;
 }
 
+fun mq_deadline(user: u64) u64 {
+    if (user == 0) { ret 0; }
+    if (ok(user, 16, 0) == 0) { ret e(abi.E_FAULT); }
+    val ts: *abi.Timespec = user::*abi.Timespec;
+    val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
+    if (ns >= 1000000000) { ret e(abi.E_INVAL); }
+    if (sec::i64 < 0) { ret 1; }
+    if (sec > (abi.ERR_MIN - 1 - ns) / 1000000000) { ret abi.ERR_MIN - 1; }
+    val absolute: u64 = sec * 1000000000 + ns;
+    if (absolute == 0) { ret 1; }
+    if (abi.is_err(absolute) != 0) { ret abi.ERR_MIN - 1; }
+    ret absolute;
+}
+
+fun sys_mq_open(name: u64, length: u64, flags: u64, mode: u64, attrs: u64) u64 {
+    if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
+    if (ok(name, length, 0) == 0) { ret e(abi.E_FAULT); }
+    if ((flags & ~(abi.O_READ | abi.O_WRITE | abi.O_CREATE | abi.O_EXCL | abi.O_NONBLOCK | abi.O_CLOEXEC)) != 0 || (flags & (abi.O_READ | abi.O_WRITE)) == 0) { ret e(abi.E_INVAL); }
+    var opened: u64 = 0; var index: u64 = 0;
+    for (index < abi.MAX_HANDLES) { val f: *file.Handle = handle(index); if (f != nil && f.kind == file.MQUEUE) { opened = opened + 1; } index = index + 1; }
+    if (opened >= 64) { ret e(abi.E_MFILE); }
+    var max: u64 = 10; var size: u64 = 8192;
+    if (attrs != 0 && (flags & abi.O_CREATE) != 0) {
+        if (ok(attrs, 16, 0) == 0) { ret e(abi.E_FAULT); }
+        val a: *u64 = attrs::*u64; max = a[0]; size = a[1];
+    }
+    var q: *mqueue.Queue = nil;
+    val created: u64 = mqueue.open(name::*u8, length, flags, mode, max, size, ?q);
+    if (abi.is_err(created) != 0) { ret created; }
+    val h: *file.Handle = file.open_mqueue(q, flags);
+    if (h == nil) { mqueue.close(q); ret e(abi.E_NOMEM); }
+    val fd: u64 = install(h);
+    if (abi.is_err(fd) != 0) { file.close(h); }
+    or ((flags & abi.O_CLOEXEC) != 0) { cur().fdflags[fd] = abi.FD_CLOEXEC::u8; }
+    ret fd;
+}
+fun sys_mq_unlink(name: u64, length: u64) u64 {
+    if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
+    if (ok(name, length, 0) == 0) { ret e(abi.E_FAULT); }
+    ret mqueue.unlink(name::*u8, length);
+}
+fun sys_mq_io(fd: u64, buf: u64, length: u64, prio: u64, deadline: u64, writing: u8) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+    if ((writing != 0 && (h.flags & abi.O_WRITE) == 0) || (writing == 0 && (h.flags & abi.O_READ) == 0)) { ret e(abi.E_BADF); }
+    if (writing != 0 && length > q.msgsize) { ret e(abi.E_MSGSIZE); }
+    if (writing == 0 && length < q.msgsize) { ret e(abi.E_MSGSIZE); }
+    var size: u64 = length;
+    if (writing == 0) { size = q.msgsize; }
+    if (ok(buf, size, (writing == 0)::u8) == 0) { ret e(abi.E_FAULT); }
+    if (writing == 0 && prio != 0 && ok(prio, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    val until: u64 = mq_deadline(deadline);
+    if (abi.is_err(until) != 0) { ret until; }
+    val buffer: u64 = transfer_buffer(size + 1);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    val nb: u8 = ((h.flags & abi.O_NONBLOCK) != 0)::u8;
+    if (writing != 0) {
+        mem.copy(buffer, buf, size);
+        ret mqueue.send(q, buffer, length, prio, nb, until);
+    }
+    var priority: u64 = 0;
+    val result: u64 = mqueue.receive(q, buffer, length, ?priority, nb, until);
+    if (abi.is_err(result) != 0) { ret result; }
+    if (ok(buf, result, 1) == 0 || (prio != 0 && ok(prio, 8, 1) == 0)) { ret e(abi.E_FAULT); }
+    mem.copy(buf, buffer, result);
+    if (prio != 0) { @(prio::*u64) = priority; }
+    ret result;
+}
+fun sys_mq_attr(fd: u64, flags: u64, out: u64) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    if (flags != 0xFFFFFFFFFFFFFFFF && (flags & ~abi.O_NONBLOCK) != 0) { ret e(abi.E_INVAL); }
+    if (out != 0) {
+        if (ok(out, 32, 1) == 0) { ret e(abi.E_FAULT); }
+        val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+        val a: *u64 = out::*u64;
+        a[0] = h.flags & abi.O_NONBLOCK; a[1] = q.maxmsg; a[2] = q.msgsize; a[3] = q.count;
+    }
+    if (flags != 0xFFFFFFFFFFFFFFFF) { h.flags = (h.flags & ~abi.O_NONBLOCK) | flags; }
+    ret 0;
+}
+fun sys_mq_notify(fd: u64, sig: u64, value: u64, enabled: u64) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+    if (enabled == 4) { # release the notification worker's private duplicate
+        cur().handles[fd] = 0; cur().fdflags[fd] = 0; file.close(h); ret 0;
+    }
+    if (enabled == 0) {
+        var n: *mqueue.Notification = h.offset::*mqueue.Notification;
+        for (n != nil) { mqueue.cancel(q, n, cur().pid); n = n.next; }
+        ret 0;
+    }
+    if (enabled == 3) {
+        var n: *mqueue.Notification = h.offset::*mqueue.Notification;
+        for (n != nil && n.id != sig) { n = n.next; }
+        val result: u64 = mqueue.wait_notification(n);
+        if (abi.is_err(result) != 0 && result != e(abi.E_CANCELED)) { ret result; }
+        var link: **mqueue.Notification = (?h.offset)::**mqueue.Notification;
+        for (@link != nil && @link != n) { link = ?(@link).next; }
+        if (@link != nil) { @link = n.next; heap.free(n::u64); }
+        ret result;
+    }
+    if (enabled != 1 && enabled != 2) { ret e(abi.E_INVAL); }
+    var old_link: **mqueue.Notification = (?h.offset)::**mqueue.Notification;
+    for (@old_link != nil) {
+        val old: *mqueue.Notification = @old_link;
+        if (old.threaded == 0 && old.ready != 0) { @old_link = old.next; heap.free(old::u64); }
+        or { old_link = ?old.next; }
+    }
+    val n: *mqueue.Notification = heap.zalloc($size_of(mqueue.Notification)::u64)::*mqueue.Notification;
+    if (n == nil) { ret e(abi.E_NOMEM); }
+    val result: u64 = mqueue.notify(q, n, sig, value);
+    if (abi.is_err(result) != 0) { heap.free(n::u64); ret result; }
+    n.threaded = (enabled == 2)::u8;
+    n.next = h.offset::*mqueue.Notification; h.offset = n::u64;
+    if (enabled == 2) { ret n.id; }
+    ret 0;
+}
+
+fun posix_thread(tid: u64) *proc.Proc {
+    if (tid == 0) { ret proc.current_thread(); }
+    var i: u64 = 0;
+    for (i < proc.MAX) {
+        val t: *proc.Proc = proc.slot(i);
+        if (t.state != proc.FREE && t.state != proc.ZOMBIE && t.pid == tid) { ret t; }
+        i = i + 1;
+    }
+    ret nil;
+}
+fun valid_scheduling(kind: u64, priority: u64, low: u64, period: u64, budget: u64, maximum: u64) u8 {
+    if (priority > 99) { ret 0; }
+    if (kind == proc.SCHED_SPORADIC) {
+        if (low == 0 || priority <= low || period == 0 || budget == 0 || budget > period ||
+            maximum == 0 || maximum > proc.SS_REPL_MAX) { ret 0; }
+        ret 1;
+    }
+    ret (kind <= 2 && ((kind == 0 && priority == 0) || (kind != 0 && priority != 0)))::u8;
+}
+
+fun apply_scheduling(t: *proc.Proc, kind: u64, priority: u64, low: u64, period: u64, budget: u64, maximum: u64) {
+    if (kind == proc.SCHED_SPORADIC) { proc.set_sporadic(t, priority, low, period, budget, maximum); }
+    or { proc.set_scheduling(t, kind, priority); }
+}
+
+fun sys_posix_sched(op: u64, tid: u64, policy: u64, priority: u64, out: u64) u64 {
+    if (op == 3) { ret smp.online(); }
+    if (op > 9) { ret e(abi.E_INVAL); }
+    var t: *proc.Proc = posix_thread(tid);
+    if (t == nil) { ret e(abi.E_SRCH); }
+    val owner: *proc.Proc = proc.process_of(t);
+    if (cur().euid != 0 && cur().euid != owner.uid && cur().euid != owner.euid) { ret e(abi.E_PERM); }
+    # Process-directed calls address the group's external configuration;
+    # pthread calls (4 and 6) address the individual scheduling context.
+    val process_call: u8 = (op == 5 || op == 7 || op == 8 || op < 3)::u8;
+    if (process_call != 0 && t.process_scope != 0 && tid == 0) { t = owner; }
+    val use_scope: u8 = (process_call != 0 && t == owner && owner.scope.members != 0)::u8;
+    var old_policy: u64 = t.sched_policy;
+    var old_priority: u64 = proc.scheduling_priority(t);
+    var ss: *proc.Sporadic = ?t.sporadic;
+    if (use_scope != 0) {
+        old_policy = owner.scope.policy;
+        old_priority = owner.scope.priority;
+        ss = ?owner.scope.sporadic;
+        if (old_policy == proc.SCHED_SPORADIC) { old_priority = ss.high; }
+    }
+    if (op == 0 || op == 4 || op == 8) {
+        if (op == 0 && out == 0) { ret 0; }
+        var bytes: u64 = 16;
+        if (op != 0) { bytes = 48; }
+        if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
+        val a: *u64 = out::*u64;
+        a[0] = old_policy; a[1] = old_priority;
+        if (op != 0) { a[2] = ss.low; a[3] = ss.period; a[4] = ss.budget; a[5] = ss.maximum; }
+        ret 0;
+    }
+    if (op == 9) {
+        if (valid_scheduling(t.sched_policy, priority, t.sporadic.low, t.sporadic.period, t.sporadic.budget, t.sporadic.maximum) == 0) { ret e(abi.E_INVAL); }
+        if (cur().euid != 0 && (owner.uid != cur().euid || priority > proc.scheduling_priority(t))) { ret e(abi.E_PERM); }
+        proc.change_priority(t, priority);
+        t.scope_inherited = 0;
+        smp.kick();
+        ret 0;
+    }
+    var params: [6]u64;
+    params[0] = policy; params[1] = priority;
+    if (op == 5 || op == 6 || op == 7) {
+        if (ok(out, 48, 0) == 0) { ret e(abi.E_FAULT); }
+        mem.copy((?params[0])::u64, out, 48);
+    }
+    if (op == 1 || op == 5) { params[0] = old_policy; }
+    if (valid_scheduling(params[0], params[1], params[2], params[3], params[4], params[5]) == 0) { ret e(abi.E_INVAL); }
+    if (cur().euid != 0 && (owner.uid != cur().euid || params[0] != 0 || params[1] > old_priority)) { ret e(abi.E_PERM); }
+    if (op < 3 && out != 0) {
+        if (ok(out, 16, 1) == 0) { ret e(abi.E_FAULT); }
+        val previous: *u64 = out::*u64;
+        previous[0] = old_policy; previous[1] = old_priority;
+    }
+    apply_scheduling(t, params[0], params[1], params[2], params[3], params[4], params[5]);
+    if (process_call != 0 && t == owner) { proc.update_process_scope(owner); }
+    if (op == 6) { t.scope_inherited = 0; }
+    smp.kick();
+    if (op == 7) { ret old_policy; }
+    ret 0;
+}
+
+# Extra signal operations preserve the old SDK signal syscalls and bit layout.
+# POSIX userspace rotates its bit-0=signal-1 representation at this boundary.
+# poll records are three words: signed fd, requested EV bits, returned bits.
+# 0x10 is POLLNVAL, distinct from an I/O error on an existing descriptor.
+fun sys_posix_poll(records: u64, count: u64, timeout: u64, mask: u64) u64 {
+    if (count > abi.MAX_HANDLES) { ret e(abi.E_INVAL); }
+    if (count != 0 && ok(records, count * 24, 1) == 0) { ret e(abi.E_FAULT); }
+    var until: u64 = 0;
+    if (timeout != 0) {
+        if (ok(timeout, 16, 0) == 0) { ret e(abi.E_FAULT); }
+        val ts: *abi.Timespec = timeout::*abi.Timespec;
+        if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+        val duration: u64 = ts.sec * apic.HZ + (ts.nsec * apic.HZ + 999999999) / 1000000000;
+        if (duration > 0xFFFFFFFFFFFFFFFF - proc.uptime_ticks()) { ret e(abi.E_INVAL); }
+        until = proc.uptime_ticks() + duration;
+    }
+    val t: *proc.Proc = proc.current_thread();
+    val old_mask: u64 = t.sig_mask;
+    if (mask != 0) {
+        if (ok(mask, 8, 0) == 0) { ret e(abi.E_FAULT); }
+        t.sig_mask = @(mask::*u64) & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+    }
+    var result: u64 = 0;
+    for {
+        if (count != 0 && ok(records, count * 24, 1) == 0) { result = e(abi.E_FAULT); brk; }
+        net.poll();
+        val entries: *u64 = records::*u64;
+        var index: u64 = 0; var ready: u64 = 0;
+        for (index < count) {
+            val fd: u64 = entries[index * 3];
+            var events: u64 = 0;
+            if (fd::i64 >= 0) {
+                val h: *file.Handle = handle(fd);
+                if (h == nil) { events = 0x10; }
+                or { events = queue.readiness(h) & (entries[index * 3 + 1] | abi.EV_ERROR | abi.EV_HANGUP); }
+            }
+            entries[index * 3 + 2] = events;
+            if (events != 0) { ready = ready + 1; }
+            index = index + 1;
+        }
+        if (ready != 0) { result = ready; brk; }
+        if (proc.interrupted(cur()) != 0) { result = e(abi.E_INTR); brk; }
+        if (timeout != 0 && proc.uptime_ticks() >= until) { brk; }
+        proc.sleep_ticks(1);
+    }
+    if (mask != 0) {
+        if (result == e(abi.E_INTR)) { t.sig_restore_mask = old_mask; t.sig_restore_pending = 1; }
+        or { t.sig_mask = old_mask; }
+    }
+    ret result;
+}
+
+fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
+    val p: *proc.Proc = cur();
+    val t: *proc.Proc = proc.current_thread();
+    if (op == 16) { ret sys_posix_poll(a, b, c, d); }
+    if (op == 21) { # are any threads still blocked on this futex?
+        if ((a & 3) != 0 || ok(a, 4, 0) == 0) { ret e(abi.E_FAULT); }
+        ret proc.futex_has_waiters(p, futex_key(a))::u64;
+    }
+    if (op == 20) {
+        fs_lock.acquire();
+        vfs.set_cred(p.euid, p.egid);
+        fin { fs_lock.release(); }
+        if (a == 0) { ret sysv_shm.create(b, c, d); }
+        if (a == 1) { ret sysv_shm.attach(b, c, d); }
+        if (a == 2) { ret sysv_shm.detach(b); }
+        if (a == 3) {
+            var data: [13]u64;
+            if (c == 1 || c == 2) {
+                if (ok(d, 104, (c == 2)::u8) == 0) { ret e(abi.E_FAULT); }
+                if (c == 1) { mem.copy((?data[0])::u64, d, 104); }
+            }
+            val result: u64 = sysv_shm.control(b, c, ?data[0]);
+            if (abi.is_err(result) == 0 && c == 2) {
+                if (ok(d, 104, 1) == 0) { ret e(abi.E_FAULT); }
+                mem.copy(d, (?data[0])::u64, 104);
+            }
+            ret result;
+        }
+        ret e(abi.E_INVAL);
+    }
+    if (op == 19) {
+        if (ok(a, 260, 1) == 0) { ret e(abi.E_FAULT); }
+        mem.fill(a, 0, 260);
+        val release: *u8 = $project.version;
+        var count: u64 = 0;
+        for (release[count] != 0 && count < 64) { count = count + 1; }
+        mem.copy(a, "MachOS"::u64, 6);
+        mem.copy(a + 65, release::u64, count);
+        mem.copy(a + 130, "Mach kernel"::u64, 11);
+        mem.copy(a + 195, "x86_64"::u64, 6);
+        ret 0;
+    }
+    if (op == 18) {
+        if (b == 1) { mmap.unlock_all(p); ret 0; }
+        fs_lock.acquire();
+        proc.pause_siblings();
+        val result: u64 = mmap.lock_all(p, a);
+        proc.resume_siblings();
+        fs_lock.release();
+        ret result;
+    }
+    if (op == 17) {
+        if (c > 1) { ret e(abi.E_INVAL); }
+        fs_lock.acquire();
+        proc.pause_siblings();
+        val result: u64 = mmap.lock_range(p, a, b, c::u8, 1);
+        proc.resume_siblings();
+        fs_lock.release();
+        ret result;
+    }
+    if (op == 0) { # atomic sigaction: record = handler, mask, flags, restorer, dispatch
+        if (a == 0 || a >= abi.NSIG || a == abi.SIGKILL || a == abi.SIGSTOP) { ret e(abi.E_INVAL); }
+        var supplied: [5]u64;
+        if (b != 0) {
+            if (ok(b, 40, 0) == 0) { ret e(abi.E_FAULT); }
+            mem.copy((?supplied[0])::u64, b, 40);
+            if (supplied[0] >= vmm.USER_END || supplied[3] >= vmm.USER_END || supplied[4] >= vmm.USER_END) { ret e(abi.E_FAULT); }
+            if ((supplied[2] & ~0xDC000007u64) != 0) { ret e(abi.E_INVAL); }
+        }
+        if (c != 0) {
+            if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+            val old: *u64 = c::*u64;
+            old[0] = p.sig_handler[a]; old[1] = p.sig_hmask[a]; old[2] = p.sig_flags[a]; old[3] = p.restorer; old[4] = p.sig_dispatch[a];
+        }
+        if (b != 0) {
+            p.sig_handler[a] = supplied[0]; p.sig_hmask[a] = supplied[1]; p.sig_flags[a] = supplied[2];
+            p.sig_dispatch[a] = supplied[4]; p.restorer = supplied[3];
+            if (supplied[0] == abi.SIG_IGN) {
+                proc.discard_signal(p, a);
+                var i: u64 = 0;
+                for (i < proc.MAX) { val target: *proc.Proc = proc.slot(i); if (proc.process_of(target) == p) { proc.discard_thread_signal(target, a); } i = i + 1; }
+            }
+        }
+        ret 0;
+    }
+    if (op == 1) { ret p.process_signals.sig_pending | t.thread_signals.sig_pending; }
+    if (op == 2) { # sigtimedwait: a mask, b relative timespec or 0, c output metadata
+        if (c != 0 && ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+        var until: u64 = 0;
+        if (b != 0) {
+            if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
+            val ts: *abi.Timespec = b::*abi.Timespec;
+            if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+            until = proc.uptime_ticks() + ts.sec * apic.HZ + (ts.nsec + 1000000000 / apic.HZ - 1) / (1000000000 / apic.HZ);
+        }
+        for {
+            val pending: u64 = (p.process_signals.sig_pending | t.thread_signals.sig_pending) & a & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+            var sig: u64 = 1;
+            for (sig < abi.NSIG && (pending & abi.sigbit(sig)) == 0) { sig = sig + 1; }
+            if (sig < abi.NSIG) {
+                var source: *proc.ThreadSignals = ?p.process_signals;
+                if ((t.thread_signals.sig_pending & abi.sigbit(sig)) != 0) {
+                    source = ?t.thread_signals;
+                    proc.consume_thread_signal(t, sig);
+                } or { proc.consume_signal(p, sig); }
+                if (c != 0) {
+                    if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+                    val info: *u64 = c::*u64;
+                    info[0] = sig; info[1] = source.sig_sender[sig]; info[2] = source.sig_uid[sig]; info[3] = source.sig_value[sig]; info[4] = source.sig_code[sig];
+                }
+                ret sig;
+            }
+            if (b != 0 && proc.uptime_ticks() >= until) { ret e(abi.E_AGAIN); }
+            if (proc.interrupted(p) != 0) { ret e(abi.E_INTR); }
+            if (b == 0) { proc.sleep_on(p::u64); }
+            or { proc.sleep_on_for(p::u64, until - proc.uptime_ticks()); }
+        }
+    }
+    if (op == 3) { # sigsuspend: restore the old mask through the delivered frame
+        val old: u64 = t.sig_mask;
+        t.sig_mask = a & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+        for (proc.interrupted(p) == 0) { proc.sleep_on(p::u64); }
+        t.sig_restore_mask = old; t.sig_restore_pending = 1;
+        ret e(abi.E_INTR);
+    }
+    if (op == 4) { # tgkill
+        val target: *proc.Proc = posix_thread(b);
+        if (target == nil || proc.process_of(target).pid != a) { ret e(abi.E_SRCH); }
+        if (c >= abi.NSIG) { ret e(abi.E_INVAL); }
+        val owner: *proc.Proc = proc.process_of(target);
+        if (may_signal(p, owner) == 0) { ret e(abi.E_PERM); }
+        if (d > 1 || (d == 1 && target != t)) { ret e(abi.E_INVAL); }
+        var code: u64 = 0xFFFFFFFFFFFFFFFA; # SI_TKILL
+        if (d == 1) { code = 0; } # SI_USER for raise()
+        if (c != 0) { proc.send_thread(target, c, code); }
+        ret 0;
+    }
+    if (op == 5) { # sigqueue, including signal zero existence/permission probes
+        if (b >= abi.NSIG) { ret e(abi.E_INVAL); }
+        val target: *proc.Proc = proc.find(a);
+        if (target == nil) { ret e(abi.E_SRCH); }
+        if (may_signal(p, target) == 0) { ret e(abi.E_PERM); }
+        if (b == 0) { ret 0; }
+        ret proc.send_info(target, b, p.pid, p.euid, c, 0xFFFFFFFFFFFFFFFF);
+    }
+    if (op == 6) { # sigaltstack: input/output = address, size, flags
+        var supplied: [3]u64;
+        if (a != 0) {
+            if (ok(a, 24, 0) == 0) { ret e(abi.E_FAULT); }
+            mem.copy((?supplied[0])::u64, a, 24);
+            if (t.sig_alt_onstack != 0) { ret e(abi.E_PERM); }
+            if ((supplied[2] & ~2u64) != 0) { ret e(abi.E_INVAL); }
+            if ((supplied[2] & 2) == 0 && (supplied[1] < 2048 || ok(supplied[0], supplied[1], 1) == 0)) { ret e(abi.E_NOMEM); }
+        }
+        if (b != 0) {
+            if (ok(b, 24, 1) == 0) { ret e(abi.E_FAULT); }
+            val old: *u64 = b::*u64; old[0] = t.sig_alt_address; old[1] = t.sig_alt_size;
+            old[2] = t.sig_alt_onstack::u64;
+            if (t.sig_alt_size == 0) { old[2] = 2; }
+        }
+        if (a != 0 && (supplied[2] & 2) == 0) { t.sig_alt_address = supplied[0]; t.sig_alt_size = supplied[1]; }
+        if (a != 0 && (supplied[2] & 2) != 0) { t.sig_alt_size = 0; }
+        ret 0;
+    }
+    if (op == 7) { # interval timers: input/output interval sec/usec, value sec/usec
+        if (a > 2) { ret e(abi.E_INVAL); }
+        var now: u64 = proc.uptime_ticks();
+        var deadline: u64 = p.alarm_at; var interval: u64 = p.alarm_interval;
+        if (a != 0) {
+            deadline = p.cpu_alarm_at[a - 1]; interval = p.cpu_alarm_interval[a - 1];
+            now = p.user_ticks; if (a == 2) { now = p.cpu_ticks; }
+        }
+        var supplied: [4]u64;
+        if (b != 0) {
+            if (ok(b, 32, 0) == 0) { ret e(abi.E_FAULT); }
+            mem.copy((?supplied[0])::u64, b, 32);
+            if (supplied[1] >= 1000000 || supplied[3] >= 1000000 || supplied[0] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2 || supplied[2] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+        }
+        if (c != 0) {
+            if (ok(c, 32, 1) == 0) { ret e(abi.E_FAULT); }
+            var left: u64 = 0;
+            if (deadline > now) { left = deadline - now; }
+            val old: *u64 = c::*u64;
+            old[0] = interval / apic.HZ; old[1] = (interval % apic.HZ) * (1000000 / apic.HZ);
+            old[2] = left / apic.HZ; old[3] = (left % apic.HZ) * (1000000 / apic.HZ);
+        }
+        if (b != 0) {
+            interval = supplied[0] * apic.HZ + (supplied[1] * apic.HZ + 999999) / 1000000;
+            val ticks: u64 = supplied[2] * apic.HZ + (supplied[3] * apic.HZ + 999999) / 1000000;
+            if (ticks > 0xFFFFFFFFFFFFFFFF - now) { ret e(abi.E_INVAL); }
+            deadline = 0;
+            if (ticks != 0) { deadline = now + ticks; }
+            if (a == 0) { p.alarm_at = deadline; p.alarm_interval = interval; }
+            or { p.cpu_alarm_at[a - 1] = deadline; p.cpu_alarm_interval[a - 1] = interval; }
+        }
+        ret 0;
+    }
+    if (op == 8) { # effective credentials without changing real ids
+        if (b > 0xFFFFFFFF || a > 1) { ret e(abi.E_INVAL); }
+        if (a == 0) {
+            if (p.euid != 0 && b != p.uid && b != p.euid) { ret e(abi.E_PERM); }
+            p.euid = b;
+        } or {
+            if (p.euid != 0 && b != p.gid && b != p.egid) { ret e(abi.E_PERM); }
+            p.egid = b;
+        }
+        ret 0;
+    }
+    if (op == 9) { # asynchronous I/O/timer notification, only to the caller
+        if (a == 0 || a >= abi.NSIG || (c != 0xFFFFFFFFFFFFFFFC && c != 0xFFFFFFFFFFFFFFFE)) { ret e(abi.E_INVAL); }
+        ret proc.send_info(p, a, p.pid, p.euid, b, c);
+    }
+    if (op == 10) { # clock_settime
+        if (a != abi.CLOCK_REALTIME) { ret e(abi.E_INVAL); }
+        if (p.euid != 0) { ret e(abi.E_PERM); }
+        if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
+        val ts: *abi.Timespec = b::*abi.Timespec;
+        val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
+        if (sec::i64 < 0 || ns >= 1000000000 || sec > (0xFFFFFFFFFFFFFFFF - ns) / 1000000000) { ret e(abi.E_INVAL); }
+        clock.set_ns(sec * 1000000000 + ns);
+        ret 0;
+    }
+    if (op == 11) { # clock_nanosleep, including realtime absolute deadlines
+        if (a > 1 || b > 1) { ret e(abi.E_INVAL); }
+        if (ok(c, 16, 0) == 0 || (d != 0 && ok(d, 16, 1) == 0)) { ret e(abi.E_FAULT); }
+        var supplied: abi.Timespec;
+        mem.copy((?supplied)::u64, c, 16);
+        if (supplied.sec::i64 < 0 || supplied.nsec >= 1000000000 || supplied.sec > (0xFFFFFFFFFFFFFFFF - supplied.nsec) / 1000000000) { ret e(abi.E_INVAL); }
+        var deadline: u64 = supplied.sec * 1000000000 + supplied.nsec;
+        if (b == 0) {
+            val now: u64 = clock.mono_ns();
+            if (deadline > 0xFFFFFFFFFFFFFFFF - now) { ret e(abi.E_INVAL); }
+            deadline = deadline + now;
+        }
+        for {
+            # Job-control stops pause the process without interrupting sleep.
+            # Keep the original deadline, so elapsed stopped time still counts.
+            val ready: u64 = (p.process_signals.sig_pending | t.thread_signals.sig_pending) & (~t.sig_mask | abi.sigbit(abi.SIGSTOP) | abi.sigbit(abi.SIGKILL));
+            if ((ready & abi.sigbit(abi.SIGKILL)) == 0) {
+                var stop: u64 = abi.SIGSTOP;
+                for (stop <= 22) {
+                    if ((ready & abi.sigbit(stop)) != 0 && (stop == abi.SIGSTOP || p.sig_handler[stop] == abi.SIG_DFL)) {
+                        if ((t.thread_signals.sig_pending & abi.sigbit(stop)) != 0) { proc.consume_thread_signal(t, stop); }
+                        or { proc.consume_signal(p, stop); }
+                        proc.stop_self(stop); brk;
+                    }
+                    stop = stop + 1;
+                }
+            }
+            var now: u64 = clock.mono_ns();
+            if (a == abi.CLOCK_REALTIME && b != 0) { now = clock.real_ns(); }
+            if (now >= deadline) { ret 0; }
+            val remaining: u64 = deadline - now;
+            if (proc.interrupted(p) != 0) {
+                if (b == 0 && d != 0) {
+                    if (ok(d, 16, 1) == 0) { ret e(abi.E_FAULT); }
+                    val left: *abi.Timespec = d::*abi.Timespec;
+                    left.sec = remaining / 1000000000; left.nsec = remaining % 1000000000;
+                }
+                ret e(abi.E_INTR);
+            }
+            proc.sleep_on_for(clock.wait_channel(), remaining / (1000000000 / apic.HZ) + 1);
+        }
+    }
+    if (op == 12) { # times(): measured process and reaped-child CPU ticks
+        if (ok(a, 32, 1) == 0) { ret e(abi.E_FAULT); }
+        val output: *u64 = a::*u64;
+        output[0] = p.user_ticks; output[1] = p.system_ticks;
+        output[2] = p.child_user_ticks; output[3] = p.child_system_ticks;
+        ret proc.uptime_ticks();
+    }
+    if (op == 13) { ret mmap.sync(p, a, b, c); }
+    if (op == 14) { # RLIMIT_NOFILE: [soft, hard], bounded by the fd table
+        if (a > 3) { ret e(abi.E_INVAL); }
+        var old_soft: u64 = p.nofile_soft; var old_hard: u64 = p.nofile_hard;
+        if (a == 1) { old_soft = p.virtual_soft; old_hard = p.virtual_hard; }
+        if (a == 2) { old_soft = p.memlock_soft; old_hard = p.memlock_hard; }
+        if (a == 3) { old_soft = p.data_soft; old_hard = p.data_hard; }
+        var limits: [2]u64;
+        if (b != 0) {
+            if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
+            mem.copy((?limits[0])::u64, b, 16);
+            if (limits[0] > limits[1]) { ret e(abi.E_INVAL); }
+            if ((a == 0 && limits[1] > abi.MAX_HANDLES) || (limits[1] > old_hard && p.euid != 0)) { ret e(abi.E_PERM); }
+        }
+        if (c != 0) {
+            if (ok(c, 16, 1) == 0) { ret e(abi.E_FAULT); }
+            val old: *u64 = c::*u64; old[0] = old_soft; old[1] = old_hard;
+        }
+        if (b != 0) {
+            if (a == 0) { p.nofile_soft = limits[0]; p.nofile_hard = limits[1]; }
+            or (a == 1) { p.virtual_soft = limits[0]; p.virtual_hard = limits[1]; }
+            or (a == 2) { p.memlock_soft = limits[0]; p.memlock_hard = limits[1]; }
+            or { p.data_soft = limits[0]; p.data_hard = limits[1]; }
+        }
+        ret 0;
+    }
+    ret e(abi.E_INVAL);
+}
+
 fun sys_stack_bounds(low: u64, high: u64) u64 {
     if (ok(low, 8, 1) == 0 || ok(high, 8, 1) == 0) { ret e(abi.E_FAULT); }
     @(low::*u64) = exec.STACK_TOP - exec.STACK_RESERVE;
@@ -1825,7 +2545,10 @@ fun sys_readdir_long(fd: u64, index: u64, out: u64) u64 {
     val f: *file.Handle = handle(fd);
     if (f == nil || f.kind != file.NODE) { ret e(abi.E_BADF); }
     if (f.node.kind != abi.KIND_DIR) { ret e(abi.E_NOTDIR); }
-    if (ok(out, $size_of(abi.LongEntry)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    val sequential: u8 = (index == 0xFFFFFFFFFFFFFFFF)::u8;
+    var bytes: u64 = $size_of(abi.LongEntry);
+    if (sequential != 0) { index = f.offset; bytes = bytes + 8; }
+    if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
     val c: *vfs.Node = vfs.nth_child(f.node, index);
     if (c == nil) { ret 0; }
     val en: *abi.LongEntry = out::*abi.LongEntry;
@@ -1837,6 +2560,12 @@ fun sys_readdir_long(fd: u64, index: u64, out: u64) u64 {
     en.gid = c.gid;
     en.name_len = c.name_len;
     mem.copy((?en.name[0])::u64, (?c.name[0])::u64, c.name_len);
+    if (sequential != 0) {
+        f.offset = f.offset + 1;
+        var inode: u64 = c.ino;
+        if (inode == 0) { inode = index + 1; }
+        @((out + $size_of(abi.LongEntry)::u64)::*u64) = inode;
+    }
     ret 1;
 }
 
@@ -1856,7 +2585,11 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.WRITE) {
         val h: *file.Handle = handle(a);
         if (h == nil) { ret e(abi.E_BADF); }
-        if (c == 0) { ret 0; }
+        if (h.kind == file.LOCAL_SOCKET && h.local.kind == abi.SOCK_DGRAM && c > local.CAPACITY / 2) { ret e(abi.E_MSGSIZE); }
+        if (c == 0) {
+            if (h.kind == file.LOCAL_SOCKET) { ret file.write(h, b, 0); }
+            ret 0;
+        }
         if (ok(b, c, 0) == 0) { ret e(abi.E_FAULT); }
         if (proc.current_thread().io_handle != 0) { ret buffered_io(h, b, c, 1); }
         ret file.write(h, b, c);
@@ -1875,6 +2608,14 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.AFFINITY) { ret sys_affinity(a, b, c, d); }
     if (n == abi.STACK_BOUNDS) { ret sys_stack_bounds(a, b); }
     if (n == abi.READDIR_LONG) { ret sys_readdir_long(a, b, c); }
+    if (n == abi.POSIX_SCHED) { ret sys_posix_sched(a, b, c, d, f5); }
+    if (n == abi.POSIX_SIGNAL) { ret sys_posix_signal(a, b, c, d, f5); }
+    if (n == abi.MQ_OPEN) { ret sys_mq_open(a, b, c, d, f5); }
+    if (n == abi.MQ_UNLINK) { ret sys_mq_unlink(a, b); }
+    if (n == abi.MQ_SEND) { ret sys_mq_io(a, b, c, d, f5, 1); }
+    if (n == abi.MQ_RECEIVE) { ret sys_mq_io(a, b, c, d, f5, 0); }
+    if (n == abi.MQ_ATTR) { ret sys_mq_attr(a, b, c); }
+    if (n == abi.MQ_NOTIFY) { ret sys_mq_notify(a, b, c, d); }
     if (n == abi.OPEN)    { ret sys_open(a, b, c, d); }
     if (n == abi.CLOSE)   { ret sys_close(a); }
     if (n == abi.SPAWN)   { ret sys_spawn(a, b, c, d, f5); }
@@ -1902,7 +2643,7 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.REMOVE)  { ret sys_remove(a, b); }
     if (n == abi.CHDIR)   { ret sys_chdir(a, b); }
     if (n == abi.GETCWD)  { ret sys_getcwd(a, b); }
-    if (n == abi.PIPE)    { ret sys_pipe(a); }
+    if (n == abi.PIPE)    { ret sys_pipe(a, 0); }
     if (n == abi.SLEEP)   { ret sys_sleep(a); }
     if (n == abi.INFO)    { ret sys_info(a); }
     if (n == abi.GETPID)  { ret cur().pid; }
@@ -1966,11 +2707,61 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.FCNTL)   { ret sys_fcntl(a, b, c); }
     if (n == abi.FSTAT)   { ret sys_fstat(a, b); }
     if (n == abi.TIME)    { ret clock.now(); }
-    if (n == abi.CLOCK)   { ret sys_clock(a, b); }
+    if (n == abi.CLOCK)   { ret sys_clock(a, b, c); }
+    if (n == abi.SOCKETPAIR) {
+        val kind: u64 = a & ~(abi.SOCK_NONBLOCK | abi.SOCK_CLOEXEC);
+        if (kind != abi.SOCK_STREAM && kind != abi.SOCK_DGRAM) { ret e(abi.E_NOTSUP); }
+        ret sys_pipe(b, a);
+    }
+    if (n == abi.FTRUNCATE) {
+        val h: *file.Handle = handle(a);
+        if (h == nil) { ret e(abi.E_BADF); }
+        if (b::i64 < 0) { ret e(abi.E_INVAL); }
+        if ((h.flags & abi.O_WRITE) == 0) { ret e(abi.E_INVAL); }
+        if (h.kind != file.NODE) { ret e(abi.E_INVAL); }
+        ret vfs.resize(h.node, b);
+    }
+    if (n == abi.POSIX_SEMAPHORE) {
+        if (a == 1) { ret semaphore.close(b); }
+        if (a != 0 && a != 2) { ret e(abi.E_INVAL); }
+        if (c > 255) { ret e(abi.E_NAMETOOLONG); }
+        if (ok(b, c, 0) == 0) { ret e(abi.E_FAULT); }
+        var name: [256]u8; mem.copy((?name[0])::u64, b, c);
+        if (a == 2) { ret semaphore.unlink(?name[0], c); }
+        if (ok(f5, 16, 0) == 0) { ret e(abi.E_FAULT); }
+        var attributes: [2]u64; mem.copy((?attributes[0])::u64, f5, 16);
+        ret semaphore.open(?name[0], c, d, attributes[0], attributes[1]);
+    }
+    if (n == abi.POSIX_TIMER) {
+        # The records are fixed-size native values; never retain user pointers.
+        if (a == 0) {
+            if (ok(c, 24, 0) == 0) { ret e(abi.E_FAULT); }
+            var event: [3]u64; mem.copy((?event[0])::u64, c, 24);
+            ret timers.create(b, event[0], event[1], event[2]);
+        }
+        if (a == 1) {
+            if (ok(c, 32, 0) == 0 || (d != 0 && ok(d, 32, 1) == 0)) { ret e(abi.E_FAULT); }
+            var input: [4]u64; var output: [4]u64;
+            mem.copy((?input[0])::u64, c, 32);
+            val r: u64 = timers.set(b, f5, ?input, ?output);
+            if (abi.is_err(r) == 0 && d != 0) { mem.copy(d, (?output[0])::u64, 32); }
+            ret r;
+        }
+        if (a == 2) {
+            if (ok(c, 32, 1) == 0) { ret e(abi.E_FAULT); }
+            var output: [4]u64; val r: u64 = timers.get(b, ?output);
+            if (abi.is_err(r) == 0) { mem.copy(c, (?output[0])::u64, 32); } ret r;
+        }
+        if (a == 3) { ret timers.remove(b); }
+        if (a == 4) { ret timers.overrun(b); }
+        if (a == 5) { ret timers.wait(b, c); }
+        ret e(abi.E_INVAL);
+    }
     if (n == abi.GETRANDOM) { ret sys_getrandom(a, b); }
     if (n == abi.PREAD)   { ret sys_pread(a, b, c, d, 0); }
     if (n == abi.PWRITE)  { ret sys_pread(a, b, c, d, 1); }
     if (n == abi.FDPATH)  { ret sys_fdpath(a, b, c); }
+    if (n == abi.EXEPATH) { ret sys_exepath(a, b); }
     if (n == abi.SOCKET)  { ret sys_socket(a, b, c); }
     if (n == abi.BIND)    { ret sys_bind(a, b, c); }
     if (n == abi.CONNECT) { ret sys_connect(a, b, c); }
@@ -1984,15 +2775,36 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.ACCEPT4) { ret sys_accept(a, b, c); }
     if (n == abi.SHUTDOWN) { ret sys_shutdown(a, b); }
     if (n == abi.GETPEERNAME) { ret sys_getpeername(a, b); }
-    if (n == abi.THREAD_SPAWN) { ret sys_thread_spawn(a, b, c, d, f5); }
-    if (n == abi.THREAD_EXIT) { ret sys_thread_exit(); }
+    if (n == abi.THREAD_SPAWN_ATTR) {
+        if (ok(a, 72, 0) == 0) { ret e(abi.E_FAULT); }
+        var attrs: [13]u64; mem.copy((?attrs[0])::u64, a, 72);
+        if ((attrs[4] & ~31u64) != 0) { ret e(abi.E_INVAL); }
+        if ((attrs[4] & 8) != 0) {
+            if (ok(a, 104, 0) == 0) { ret e(abi.E_FAULT); }
+            mem.copy((?attrs[9])::u64, a + 72, 32);
+        }
+        if ((attrs[4] & 1) != 0) {
+            if (valid_scheduling(attrs[5], attrs[6], attrs[9], attrs[10], attrs[11], attrs[12]) == 0) { ret e(abi.E_INVAL); }
+            if (cur().euid != 0 && (attrs[5] != 0 || attrs[6] != 0)) { ret e(abi.E_PERM); }
+        }
+        if ((attrs[4] & 4) != 0) {
+            var allowed: u64 = 0; var index: u64 = 0;
+            for (index < smp.MAX) { if (smp.is_up(index) != 0) { allowed = allowed | (1u64 << index); } index = index + 1; }
+            attrs[8] = attrs[8] & allowed;
+            if (attrs[8] == 0) { ret e(abi.E_INVAL); }
+        }
+        ret sys_thread_spawn(attrs[0], attrs[1], attrs[2], attrs[3], 0, ?attrs[0]);
+    }
+    if (n == abi.THREAD_SPAWN) { ret sys_thread_spawn(a, b, c, d, f5, nil); }
+    if (n == abi.THREAD_EXIT) { ret sys_thread_exit(a, b, c, d); }
     if (n == abi.FUTEX_WAIT) { ret sys_futex_wait(a, b, c, 8); }
     if (n == abi.FUTEX_WAIT32) { ret sys_futex_wait(a, b, c, 4); }
     if (n == abi.FUTEX_WAKE || n == abi.FUTEX_WAKE32) {
         var bytes: u64 = 8;
         if (n == abi.FUTEX_WAKE32) { bytes = 4; }
         if ((a & (bytes - 1)) != 0) { ret e(abi.E_FAULT); }
-        ret proc.futex_wake(cur(), a, b);
+        if (ok(a, bytes, 0) == 0) { ret e(abi.E_FAULT); }
+        ret proc.futex_wake(cur(), futex_key(a), b);
     }
     if (n == abi.SET_FSBASE) {
         if (a >= 0x800000000000) { ret e(abi.E_INVAL); }
@@ -2056,6 +2868,18 @@ fun syscall_dispatch(f: *idt.Frame, cpu_index: u64) {
     smp.unlock();
 }
 
+fun restartable_call(number: u64, fd: u64, timeout: u64, deadline: u64) u8 {
+    if ((number == abi.FUTEX_WAIT || number == abi.FUTEX_WAIT32) && timeout == 0) { ret 1; }
+    if (number == abi.READ || number == abi.WRITE) {
+        val h: *file.Handle = handle(fd);
+        if (h != nil && h.kind == file.SOCK && h.sock.timeout != 0) { ret 0; }
+        ret 1;
+    }
+    if (number == abi.WAIT || number == abi.ACCEPT || number == abi.ACCEPT4 || number == abi.PREAD || number == abi.PWRITE) { ret 1; }
+    if ((number == abi.MQ_SEND || number == abi.MQ_RECEIVE) && deadline == 0) { ret 1; }
+    ret 0;
+}
+
 fun syscall_body(f: *idt.Frame) {
     var filesystem: u8 = filesystem_call(f.rax, f.rdi, f.rdx);
     if (filesystem != 0) {
@@ -2072,7 +2896,13 @@ fun syscall_body(f: *idt.Frame) {
     # pointer it uses has been checked with ok() first
     val smap: u8 = cpu.has_smap();
     if (smap != 0) { cpu.stac(); }
+    val number: u64 = f.rax;
     f.rax = call(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+    val thread: *proc.Proc = proc.current_thread();
+    thread.restart_pending = 0;
+    if (f.rax == e(abi.E_INTR) && restartable_call(number, f.rdi, f.rdx, f.r8) != 0) {
+        thread.restart_pending = 1; thread.restart_number = number; thread.restart_rip = f.rip;
+    }
     cleanup_thread(proc.current_thread());
     if (filesystem != 0) { fs_lock.release(); }
     if (smap != 0) { cpu.clac(); }
@@ -2084,5 +2914,6 @@ fun syscall_body(f: *idt.Frame) {
         if (blk.dirty_count() > 0) { fs_lock.sync_idle(); }
     }
     proc.check_pause();
+    if (proc.higher_priority_ready() != 0) { proc.preempt(); }
     signal.deliver(f);
 }

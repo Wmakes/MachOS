@@ -7,6 +7,7 @@
 #   [ the mask before the handler ][ pad ]
 # the restorer calls SIGRETURN, which puts all of it back
 
+use mmap: machos.kern.mmap;
 use abi:  sdk.abi;
 use idt:  machos.arch.x86_64.idt;
 use cpu:  machos.arch.x86_64.cpu;
@@ -16,7 +17,7 @@ use proc: machos.kern.proc;
 use exit: machos.kern.exit;
 
 val FRAME: u64 = 176;
-val TOTAL: u64 = 704; # fxsave + Frame + mask + pad
+val TOTAL: u64 = 768; # fxsave + Frame + mask + pad
 val RED_ZONE: u64 = 128;
 
 fun unblockable() u64 { ret abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP); }
@@ -48,34 +49,66 @@ fun user_copy(dst: u64, src: u64, n: u64) {
 }
 
 # build the handler's frame; 0 if the user stack cannot take it
-fun enter_handler(p: *proc.Proc, f: *idt.Frame, sig: u64, handler: u64) u8 {
-    if (f.rsp < TOTAL + RED_ZONE + 64) { ret 0; }
-    val base: u64 = (f.rsp - RED_ZONE - TOTAL) & ~15::u64;
+fun enter_handler(p: *proc.Proc, f: *idt.Frame, sig: u64, handler: u64, source: *proc.ThreadSignals) u8 {
+    val t: *proc.Proc = proc.current_thread();
+    val flags: u64 = p.sig_flags[sig];
+    var top: u64 = f.rsp;
+    val was_alt: u8 = t.sig_alt_onstack;
+    if ((flags & 0x08000000) != 0 && t.sig_alt_size != 0 && was_alt == 0) { top = t.sig_alt_address + t.sig_alt_size; }
+    if (top < TOTAL + RED_ZONE + 64) { ret 0; }
+    val base: u64 = (top - RED_ZONE - TOTAL) & ~15::u64;
+    mmap.touch(p, base - 8, TOTAL + 8, 1);
     if (vmm.user_ok(p.pml4, base - 8, TOTAL + 8, 1) == 0) { ret 0; }
     val ret_addr: u64 = p.restorer;
-    val mask: u64 = p.sig_mask;
+    var mask: u64 = t.sig_mask;
+    if (t.sig_restore_pending != 0) { mask = t.sig_restore_mask; t.sig_restore_pending = 0; }
     user_copy(base, f::u64 - idt.FPU_AREA, idt.FPU_AREA);
     user_copy(base + idt.FPU_AREA, f::u64, FRAME);
     user_copy(base + idt.FPU_AREA + FRAME, (?mask)::u64, 8);
     user_copy(base - 8, (?ret_addr)::u64, 8);
-    p.sig_mask = p.sig_mask | p.sig_hmask[sig] | abi.sigbit(sig);
-    f.rsp = base - 8;
-    f.rip = handler;
-    f.rdi = sig;
-    f.rsi = 0;
-    f.rdx = 0;
-    f.rflags = f.rflags & ~0x500::u64; # TF and DF clear in the handler
+    var information: [8]u64;
+    information[0] = handler; information[1] = flags;
+    information[2] = source.sig_sender[sig]; information[3] = source.sig_uid[sig];
+    information[4] = source.sig_value[sig]; information[5] = source.sig_code[sig];
+    information[6] = base + idt.FPU_AREA; information[7] = was_alt::u64;
+    user_copy(base + 704, (?information[0])::u64, 64);
+    t.sig_mask = t.sig_mask | p.sig_hmask[sig];
+    if ((flags & 0x40000000) == 0) { t.sig_mask = t.sig_mask | abi.sigbit(sig); }
+    if ((flags & 0x08000000) != 0 && t.sig_alt_size != 0) { t.sig_alt_onstack = 1; }
+    val dispatch: u64 = p.sig_dispatch[sig];
+    if ((flags & 0x80000000) != 0) { p.sig_handler[sig] = abi.SIG_DFL; p.sig_flags[sig] = 0; p.sig_dispatch[sig] = 0; }
+    f.rsp = base - 8; f.rip = handler;
+    if (dispatch != 0) { f.rip = dispatch; }
+    f.rdi = sig; f.rsi = base + 704; f.rdx = 0;
+    f.rflags = f.rflags & ~0x500::u64;
     ret 1;
 }
 
 # act on the signals that are due, before returning to user mode with `f`
+fun restart_interrupted(t: *proc.Proc, f: *idt.Frame) {
+    if (t.restart_pending != 0) {
+        f.rax = t.restart_number; f.rip = t.restart_rip - 2;
+        t.restart_pending = 0;
+    }
+}
+
 pub fun deliver(f: *idt.Frame) {
     val p: *proc.Proc = proc.current();
+    val t: *proc.Proc = proc.current_thread();
     for {
-        val ready: u64 = p.sig_pending & (~p.sig_mask | unblockable());
-        if (ready == 0) { ret; }
+        val ready: u64 = (p.process_signals.sig_pending | t.thread_signals.sig_pending) & (~t.sig_mask | unblockable());
+        if (ready == 0) {
+            # Ignored signals and job-control stops do not expose EINTR.
+            restart_interrupted(t, f);
+            if (t.sig_restore_pending != 0) { t.sig_mask = t.sig_restore_mask; t.sig_restore_pending = 0; }
+            ret;
+        }
         val sig: u64 = lowest(ready);
-        p.sig_pending = p.sig_pending & ~abi.sigbit(sig);
+        var source: *proc.ThreadSignals = ?p.process_signals;
+        if ((t.thread_signals.sig_pending & abi.sigbit(sig)) != 0) {
+            source = ?t.thread_signals;
+            proc.consume_thread_signal(t, sig);
+        } or { proc.consume_signal(p, sig); }
         val h: u64 = p.sig_handler[sig];
         if (sig == abi.SIGKILL) { exit.killed_by(sig); }
         if (sig == abi.SIGSTOP || (h == abi.SIG_DFL && is_stop(sig) != 0)) {
@@ -87,7 +120,9 @@ pub fun deliver(f: *idt.Frame) {
             if (default_ignored(sig) != 0) { cnt; }
             exit.killed_by(sig);
         }
-        if (p.restorer == 0 || enter_handler(p, f, sig, h) == 0) { exit.killed_by(abi.SIGSEGV); }
+        if ((p.sig_flags[sig] & 0x10000000) != 0) { restart_interrupted(t, f); }
+        or { t.restart_pending = 0; }
+        if (p.restorer == 0 || enter_handler(p, f, sig, h, source) == 0) { exit.killed_by(abi.SIGSEGV); }
         ret; # one handler at a time; the next waits for its sigreturn
     }
 }
@@ -97,10 +132,11 @@ pub fun deliver(f: *idt.Frame) {
 pub fun fault(sig: u64) {
     val p: *proc.Proc = proc.current();
     val h: u64 = p.sig_handler[sig];
-    if (h == abi.SIG_DFL || h == abi.SIG_IGN || (p.sig_mask & abi.sigbit(sig)) != 0) {
+    if (h == abi.SIG_DFL || h == abi.SIG_IGN || (proc.current_thread().sig_mask & abi.sigbit(sig)) != 0) {
         exit.killed_by(sig);
     }
-    p.sig_pending = p.sig_pending | abi.sigbit(sig);
+    val t: *proc.Proc = proc.current_thread();
+    t.thread_signals.sig_pending = t.thread_signals.sig_pending | abi.sigbit(sig);
 }
 
 # SIGRETURN: put back what enter_handler saved; returns the saved rax
@@ -125,6 +161,9 @@ pub fun sigreturn(f: *idt.Frame) u64 {
     f.cs = cs; # never let user memory choose segments or privileged flags
     f.ss = ss;
     f.rflags = (saved.rflags & 0xDD5) | 0x202;
-    p.sig_mask = mask & ~unblockable();
+    proc.current_thread().sig_mask = mask & ~unblockable();
+    var alt: u64 = 0;
+    user_copy((?alt)::u64, base + 760, 8);
+    proc.current_thread().sig_alt_onstack = (alt != 0)::u8;
     ret saved.rax;
 }

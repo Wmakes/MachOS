@@ -87,13 +87,13 @@ pub fun total_pages() u64 { ret total_count; }
 # sharing counts for pages mapped by several address spaces (copy-on-write
 # after fork): refs[pfn] = owners - 1, so 0 means "only one". kept in a run
 # of physical memory set aside at init, reached through the hhdm
-var refs: u64 = 0;    # virtual address of the u16 array
+var refs: u64 = 0;    # virtual address of the u32 array
 var ref_pages: u64 = 0;
 
-fun ref_of(pa: u64) *u16 { ret (refs + (pa / PAGE) * 2)::*u16; }
+fun ref_of(pa: u64) *u32 { ret (refs + (pa / PAGE) * 4)::*u32; }
 
 pub fun share(pa: u64) {
-    val r: *u16 = ref_of(pa);
+    val r: *u32 = ref_of(pa);
     @r = @r + 1;
 }
 
@@ -104,7 +104,7 @@ pub fun shared(pa: u64) u8 {
 
 # drop one owner of a page; it is freed when it was the last
 pub fun release(pa: u64) {
-    val r: *u16 = ref_of(pa);
+    val r: *u32 = ref_of(pa);
     if (@r != 0) {
         @r = @r - 1;
         ret;
@@ -121,7 +121,7 @@ pub fun init(bi: *info.BootInfo) u8 {
     total_count = 0;
     range_count = 0;
     if (bi.mem_len > info.MEM_MAX) { ret 0; }
-    # room for the sharing counts: one u16 per page up to the highest one
+    # room for the sharing counts: one u32 per page up to the highest one
     var top: u64 = 0;
     var i: u64 = 0;
     for (i < bi.mem_len) {
@@ -129,7 +129,7 @@ pub fun init(bi: *info.BootInfo) u8 {
         if (r.kind == info.MEM_USABLE && r.base + r.len > top) { top = r.base + r.len; }
         i = i + 1;
     }
-    ref_pages = ((top / PAGE) * 2 + PAGE - 1) / PAGE;
+    ref_pages = ((top / PAGE) * 4 + PAGE - 1) / PAGE;
     var ref_at: u64 = 0;
     i = 0;
     for (i < bi.mem_len && ref_at == 0) {

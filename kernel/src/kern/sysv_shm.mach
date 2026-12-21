@@ -1,0 +1,182 @@
+use abi: sdk.abi;
+use proc: machos.kern.proc;
+use vfs: machos.fs.vfs;
+use file: machos.fs.file;
+use mmap: machos.kern.mmap;
+use vmm: machos.mm.vmm;
+use heap: machos.mm.heap;
+use clock: machos.kern.clock;
+
+rec Segment {
+    next: *Segment;
+    id: u64;
+    key: u64;
+    node: *vfs.Node;
+    creator_uid: u64;
+    creator_gid: u64;
+    creator_pid: u64;
+    last_pid: u64;
+    attach_time: u64;
+    detach_time: u64;
+    change_time: u64;
+    removed: u8;
+}
+var segments: *Segment;
+var next_id: u64 = 1;
+
+fun now() u64 { ret clock.real_ns() / 1000000000; }
+fun get(id: u64) *Segment {
+    var segment: *Segment = segments;
+    for (segment != nil) { if (segment.id == id) { ret segment; } segment = segment.next; }
+    ret nil;
+}
+pub fun collect() {
+    var link: **Segment = ?segments;
+    for (@link != nil) {
+        val segment: *Segment = @link;
+        if (segment.removed != 0 && segment.node.opens == 1) {
+            @link = segment.next;
+            vfs.release(segment.node);
+            heap.free(segment::u64);
+        } or { link = ?segment.next; }
+    }
+}
+
+pub fun create(key: u64, size: u64, flags: u64) u64 {
+    collect();
+    if ((flags & ~0x7FFu64) != 0) { ret abi.err(abi.E_INVAL); }
+    val p: *proc.Proc = proc.current();
+    var segment: *Segment = segments;
+    if (key != 0) {
+        for (segment != nil) {
+            if (segment.key == key && segment.removed == 0) {
+                if ((flags & 0x600) == 0x600) { ret abi.err(abi.E_EXIST); }
+                if (size > segment.node.size) { ret abi.err(abi.E_INVAL); }
+                var want: u64 = 0;
+                if ((flags & 0o444) != 0) { want = want | abi.R_OK; }
+                if ((flags & 0o222) != 0) { want = want | abi.W_OK; }
+                if (vfs.allowed(segment.node, want) == 0) { ret abi.err(abi.E_ACCES); }
+                ret segment.id;
+            }
+            segment = segment.next;
+        }
+        if ((flags & 0x200) == 0) { ret abi.err(abi.E_NOENT); }
+    }
+    if (size == 0 || size > 1024 * 1024 * 1024) { ret abi.err(abi.E_INVAL); }
+    segment = heap.zalloc($size_of(Segment)::u64)::*Segment;
+    if (segment == nil) { ret abi.err(abi.E_NOMEM); }
+    val node: *vfs.Node = vfs.anonymous_file();
+    if (node == nil) { heap.free(segment::u64); ret abi.err(abi.E_NOMEM); }
+    node.uid = p.euid; node.gid = p.egid; node.mode = flags & 0o777;
+    node.size = size; node.opens = 1;
+    segment.id = next_id; next_id = next_id + 1;
+    segment.key = key; segment.node = node;
+    segment.creator_uid = p.euid; segment.creator_gid = p.egid; segment.creator_pid = p.pid;
+    segment.change_time = now();
+    segment.next = segments; segments = segment;
+    ret segment.id;
+}
+
+pub fun attach(id: u64, address: u64, flags: u64) u64 {
+    val segment: *Segment = get(id);
+    if (segment == nil) { ret abi.err(abi.E_INVAL); }
+    if ((flags & ~0x3000u64) != 0) { ret abi.err(abi.E_INVAL); }
+    val p: *proc.Proc = proc.current();
+    var prot: u64 = abi.PROT_READ;
+    var want: u64 = abi.R_OK;
+    if ((flags & 0x1000) == 0) { prot = prot | abi.PROT_WRITE; want = want | abi.W_OK; }
+    if (vfs.allowed(segment.node, want) == 0) { ret abi.err(abi.E_ACCES); }
+    if ((flags & 0x2000) != 0) { address = address & ~4095u64; }
+    val size: u64 = (segment.node.size + 4095) & ~4095u64;
+    var map_flags: u64 = abi.MAP_SHARED;
+    if (address != 0) {
+        if ((address & 4095) != 0 || address >= vmm.USER_END || size > vmm.USER_END - address) { ret abi.err(abi.E_INVAL); }
+        var page: u64 = address;
+        for (page < address + size) {
+            if (mmap.contains(p, page) != 0 || (vmm.lookup(p.pml4, page) & vmm.P) != 0) { ret abi.err(abi.E_INVAL); }
+            page = page + 4096;
+        }
+        map_flags = map_flags | abi.MAP_FIXED;
+    }
+    var access: u64 = abi.O_READ;
+    if ((flags & 0x1000) == 0) { access = access | abi.O_WRITE; }
+    val handle: *file.Handle = file.open_node(segment.node, access);
+    if (handle == nil) { ret abi.err(abi.E_NOMEM); }
+    val result: u64 = mmap.mmap(p, address, size, prot, map_flags, handle, 0);
+    file.close(handle);
+    if (abi.is_err(result) != 0) { ret result; }
+    var index: u64 = 0;
+    for (index < p.nmaps) {
+        if (p.maps[index].start == result) { p.maps[index].segment = id; p.maps[index].attachment = result; brk; }
+        index = index + 1;
+    }
+    segment.attach_time = now(); segment.last_pid = p.pid;
+    ret result;
+}
+
+pub fun detach(address: u64) u64 {
+    val p: *proc.Proc = proc.current();
+    var found: u64 = 0;
+    var index: u64 = 0;
+    for (index < p.nmaps) {
+        val region: proc.Region = p.maps[index];
+        if (region.segment != 0 && region.attachment == address) {
+            found = region.segment;
+            val result: u64 = mmap.munmap(p, region.start, region.end - region.start);
+            if (abi.is_err(result) != 0) { ret result; }
+            index = 0;
+        } or { index = index + 1; }
+    }
+    if (found == 0) { ret abi.err(abi.E_INVAL); }
+    val segment: *Segment = get(found);
+    if (segment != nil) { segment.detach_time = now(); segment.last_pid = p.pid; }
+    collect(); ret 0;
+}
+
+fun attached(id: u64) u64 {
+    var total: u64 = 0;
+    var slot: u64 = 0;
+    for (slot < proc.MAX) {
+        val p: *proc.Proc = proc.slot(slot);
+        if (p.state != proc.FREE && p.state != proc.ZOMBIE && p.leader == nil) {
+            var index: u64 = 0;
+            for (index < p.nmaps) {
+                if (p.maps[index].segment == id) {
+                    var previous: u64 = 0;
+                    for (previous < index) {
+                        if (p.maps[previous].segment == id && p.maps[previous].attachment == p.maps[index].attachment) { brk; }
+                        previous = previous + 1;
+                    }
+                    if (previous == index) { total = total + 1; }
+                }
+                index = index + 1;
+            }
+        }
+        slot = slot + 1;
+    }
+    ret total;
+}
+
+# metadata = key, uid, gid, cuid, cgid, mode, size, atime, dtime,
+# ctime, creator pid, last pid, attachment count.
+pub fun control(id: u64, command: u64, data: *u64) u64 {
+    val segment: *Segment = get(id);
+    if (segment == nil) { ret abi.err(abi.E_INVAL); }
+    val p: *proc.Proc = proc.current();
+    if (command == 2) {
+        if (vfs.allowed(segment.node, abi.R_OK) == 0) { ret abi.err(abi.E_ACCES); }
+        data[0] = segment.key; data[1] = segment.node.uid; data[2] = segment.node.gid;
+        data[3] = segment.creator_uid; data[4] = segment.creator_gid;
+        data[5] = segment.node.mode; if (segment.removed != 0) { data[5] = data[5] | 0x200; }
+        data[6] = segment.node.size; data[7] = segment.attach_time; data[8] = segment.detach_time;
+        data[9] = segment.change_time; data[10] = segment.creator_pid; data[11] = segment.last_pid;
+        data[12] = attached(id); ret 0;
+    }
+    if (command != 0 && command != 1) { ret abi.err(abi.E_INVAL); }
+    if (p.euid != 0 && p.euid != segment.node.uid && p.euid != segment.creator_uid) { ret abi.err(abi.E_PERM); }
+    if (command == 0) { segment.removed = 1; segment.key = 0; collect(); ret 0; }
+    if (data[1] > 65535 || data[2] > 65535) { ret abi.err(abi.E_INVAL); }
+    if (p.euid != 0 && (data[1] != segment.node.uid || (data[2] != segment.node.gid && data[2] != p.egid))) { ret abi.err(abi.E_PERM); }
+    segment.node.uid = data[1]; segment.node.gid = data[2]; segment.node.mode = data[5] & 0o777;
+    segment.change_time = now(); ret 0;
+}

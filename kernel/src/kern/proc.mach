@@ -27,7 +27,7 @@ use vmm:     machos.mm.vmm;
 use heap:    machos.mm.heap;
 use mem:     machos.kern.mem;
 
-pub val MAX: u64 = 256;
+pub val MAX: u64 = 1536;
 pub val KSTACK: u64 = 16384;
 
 pub val FREE:     u64 = 0;
@@ -45,19 +45,82 @@ pub val CHAN_TIMER: u64 = 2;
 pub val CHAN_EVENTS: u64 = 3; # readers of /dev/events
 pub val CHAN_FUTEX:  u64 = 4; # threads in FUTEX_WAIT (Proc.futex: the word)
 
+pub rec QueuedSignal { next: *QueuedSignal; signal: u64; sender: u64; uid: u64; value: u64; code: u64; timer: u64; }
+
+pub rec ThreadSignals {
+    signal_queue: *QueuedSignal;
+    signal_queue_count: u64;
+    sig_pending: u64;
+    sig_sender: [65]u64;
+    sig_uid: [65]u64;
+    sig_value: [65]u64;
+    sig_code: [65]u64;
+}
+
+pub val SCHED_SPORADIC: u64 = 4;
+pub val SS_REPL_MAX: u64 = 4;
+
+pub rec Sporadic {
+    high: u64;
+    low: u64;
+    period: u64;
+    budget: u64;
+    maximum: u64;
+    remaining: u64;
+    activation: u64;
+    consumed: u64;
+    charged_at: u64;
+    count: u64;
+    due: [4]u64;
+    amount: [4]u64;
+    demoted: u8;
+}
+
+# A process-scope group has a single kernel scheduling context. Its
+# runnable members have a separate, local priority queue.
+pub rec ScopeSchedule {
+    policy: u64;
+    priority: u64;
+    order: u64;
+    sporadic: Sporadic;
+    members: u64;
+    active: *Proc;
+}
+
 pub rec Proc {
+    thread_signals: ThreadSignals;
     affinity: u64; # zero means every online CPU, otherwise an allowed CPU mask
     pid:       u64;
     ppid:      u64;  # 0 once the parent is gone
     group:     u64;
     state:     u64;
-    sig_pending: u64; # bit per signal
+    process_signals: ThreadSignals;
     sig_mask:  u64;   # blocked signals
-    sig_handler: [32]u64; # abi.SIG_DFL, SIG_IGN, or a user function
-    sig_hmask: [32]u64;   # also blocked while that handler runs
+    sig_handler: [65]u64; # abi.SIG_DFL, SIG_IGN, or a user function
+    sig_hmask: [65]u64;   # also blocked while that handler runs
+    sig_flags: [65]u64;
+    sig_dispatch: [65]u64;
+    restart_pending: u8;
+    restart_number: u64;
+    restart_rip: u64;
+    sig_restore_mask: u64;
+    sig_restore_pending: u8;
+    sig_alt_address: u64;
+    sig_alt_size: u64;
+    sig_alt_onstack: u8;
+    sched_policy: u64;
+    sched_priority: u64;
+    sched_order: u64;
+    sporadic: Sporadic;
+    scope: ScopeSchedule;
+    process_scope: u8;
+    scope_inherited: u8;
     restorer:  u64;   # where handlers return to (the SDK's sigreturn call)
     stop_sig:  u64;   # STOPPED: the signal that stopped it
     report_stop: u8;  # a stop waitpid(WUNTRACED) has not seen yet
+    cpu_alarm_at: [2]u64; # ITIMER_VIRTUAL user time, ITIMER_PROF user+system time
+    cpu_alarm_interval: [2]u64;
+    alarm_interval: u64;
     alarm_at:  u64;   # tick SIGALRM is due, 0 = none
     session:   u64;
     uid:       u64;   # real user and group
@@ -65,6 +128,16 @@ pub rec Proc {
     euid:      u64;   # effective: what permissions are checked with
     egid:      u64;
     umask:     u64;   # mode bits new files do not get
+    nofile_soft: u64;
+    nofile_hard: u64;
+    lock_future: u8;
+    memlock_soft: u64;
+    memlock_hard: u64;
+    data_soft: u64;
+    data_hard: u64;
+    virtual_soft: u64;
+    virtual_hard: u64;
+    virtual_bytes: u64;
     exit_code: u64;  # the wait status: code << 8, or the signal
     ksp:       u64;  # saved kernel rsp while switched out
     kstack:    u64;  # heap block holding the kernel stack
@@ -77,17 +150,27 @@ pub rec Proc {
     maps_cap:  u64;
     nmaps:     u64;
     mmap_next: u64;  # the next mapping goes below this
+    fixed_maps: u8; # arbitrary fixed placements require an overlap search
     pages:     u64;  # user pages mapped
+    thread_cpu_ticks: u64;
     cpu_ticks: u64;  # timer ticks spent running
+    user_ticks: u64;
+    system_ticks: u64;
+    child_user_ticks: u64;
+    child_system_ticks: u64;
     handles:   [256]u64;
     fdflags:   [256]u8; # FD_CLOEXEC per fd
     cwd:       [512]u8;
     cwd_len:   u64;
     name:      [32]u8;
+    exe_path:  [512]u8;
+    exe_len:   u64;
     name_len:  u64;
     leader:    *Proc;  # a thread: its process; nil: it is a process (its first thread)
     fsbase:    u64;    # the FS base it runs with
     clear_tid: u64;    # a thread: the word set to 0 (and woken) when it ends
+    record_wait_owner: u64;
+    futex_order: u64;
     futex:     u64;    # CHAN_FUTEX: the address it waits on
     timed_out: u8;     # a timed wait ran out
     on_cpu:    u64;    # a process: how many of its threads run now
@@ -102,13 +185,299 @@ pub rec Region {
     start: u64;
     end:   u64;
     prot:  u64;  # abi.PROT_*
+    backing: u64; # pinned vfs.Node, or zero for anonymous/stack regions
+    file_offset: u64;
+    shared: u8;
+    locked: u8;
+    data_mapping: u8;
+    segment: u64;
+    attachment: u64;
+    max_prot: u64;
 }
 
-var table: [256]Proc;
+var table: [MAX]Proc;
 var next_pid: u64 = 1;
 var cur: *Proc = nil;
+var realtime_count: u64 = 0;
+var scheduling_order: u64 = 0x8000000000000000;
+var scheduling_head: u64 = 0x8000000000000000;
+var scoped_threads: u64 = 0;
+
+fun next_schedule_order() u64 {
+    scheduling_order = scheduling_order + 1;
+    ret scheduling_order;
+}
+
+fun schedule_at_tail(t: *Proc) { t.sched_order = next_schedule_order(); }
+
+fun set_queue_priority(priority: *u64, order: *u64, value: u64) {
+    if (@priority != 0) { realtime_count = realtime_count - 1; }
+    @priority = value;
+    if (value != 0) { realtime_count = realtime_count + 1; }
+    @order = next_schedule_order();
+}
+
+fun set_effective_priority(t: *Proc, priority: u64) {
+    set_queue_priority(?t.sched_priority, ?t.sched_order, priority);
+}
+
+fun sched_time() u64 { ret cpu.ns_since_boot(cpu.rdtsc()); }
+
+pub fun set_scheduling(t: *Proc, policy: u64, priority: u64) {
+    t.sched_policy = policy;
+    set_effective_priority(t, priority);
+    mem.fill((?t.sporadic)::u64, 0, $size_of(Sporadic)::u64);
+}
+
+pub fun set_sporadic(t: *Proc, high: u64, low: u64, period: u64, budget: u64, maximum: u64) {
+    set_scheduling(t, SCHED_SPORADIC, high);
+    t.sporadic.high = high;
+    t.sporadic.low = low;
+    t.sporadic.period = period;
+    t.sporadic.budget = budget;
+    t.sporadic.maximum = maximum;
+    t.sporadic.remaining = budget;
+    if (t.state == RUNNING || t.state == RUNNABLE) {
+        t.sporadic.activation = sched_time();
+        if (t.state == RUNNING) { t.sporadic.charged_at = t.sporadic.activation; }
+    }
+}
+
+pub fun scheduling_priority(t: *Proc) u64 {
+    if (t.sched_policy == SCHED_SPORADIC) { ret t.sporadic.high; }
+    ret t.sched_priority;
+}
+
+# pthread_setschedprio retains the current policy and sporadic budget.
+pub fun change_priority(t: *Proc, priority: u64) {
+    val previous: u64 = scheduling_priority(t);
+    if (previous == priority) { ret; }
+    if (t.sched_policy == SCHED_SPORADIC) {
+        t.sporadic.high = priority;
+        if (t.sched_priority != previous) { ret; }
+    }
+    set_effective_priority(t, priority);
+    if (priority < previous) {
+        scheduling_head = scheduling_head - 1;
+        t.sched_order = scheduling_head;
+    }
+}
+
+pub fun inherit_scheduling(t: *Proc, source: *Proc) {
+    if (source.sched_policy == SCHED_SPORADIC) {
+        val ss: *Sporadic = ?source.sporadic;
+        set_sporadic(t, ss.high, ss.low, ss.period, ss.budget, ss.maximum);
+    } or { set_scheduling(t, source.sched_policy, source.sched_priority); }
+}
+
+# Replenishments are recorded in wall-clock time, independently of the
+# adjustable realtime clock. The queue is bounded by the policy parameters.
+fun refresh_budget(ss: *Sporadic, assigned: *u64, order: *u64, state: u64, now: u64) {
+    var i: u64 = 0;
+    for (i < ss.count) {
+        if (ss.due[i] <= now) {
+            ss.remaining = ss.remaining + ss.amount[i];
+            if (ss.remaining > ss.budget) { ss.remaining = ss.budget; }
+            ss.count = ss.count - 1;
+            ss.due[i] = ss.due[ss.count];
+            ss.amount[i] = ss.amount[ss.count];
+        } or { i = i + 1; }
+    }
+    var priority: u64 = ss.low;
+    if (ss.remaining != 0 && ss.count < ss.maximum) { priority = ss.high; }
+    if (@assigned != priority) {
+        if (priority == ss.high) {
+            ss.activation = 0;
+            if (state == RUNNABLE || state == RUNNING) { ss.activation = now; }
+            if (state == RUNNING) { ss.charged_at = now; }
+            ss.demoted = 0;
+            smp.kick();
+        } or { ss.demoted = 1; ss.charged_at = 0; }
+        set_queue_priority(assigned, order, priority);
+    }
+}
+
+fun replenish_budget(ss: *Sporadic, assigned: *u64, order: *u64, state: u64, now: u64) {
+    if (ss.consumed != 0) {
+        # A high-priority activation always has room for one replenishment.
+        var due: u64 = 0xFFFFFFFFFFFFFFFF;
+        if (ss.activation <= due - ss.period) { due = ss.activation + ss.period; }
+        if (due <= now) {
+            ss.remaining = ss.remaining + ss.consumed;
+            if (ss.remaining > ss.budget) { ss.remaining = ss.budget; }
+        } or {
+            ss.due[ss.count] = due;
+            ss.amount[ss.count] = ss.consumed;
+            ss.count = ss.count + 1;
+        }
+        ss.consumed = 0;
+    }
+    ss.activation = 0;
+    ss.charged_at = 0;
+    refresh_budget(ss, assigned, order, state, now);
+}
+
+fun charge_budget(ss: *Sporadic, assigned: *u64, order: *u64, state: u64, now: u64) {
+    if (ss.charged_at != 0 && @assigned == ss.high && now >= ss.charged_at) {
+        var elapsed: u64 = now - ss.charged_at;
+        if (elapsed > ss.remaining) { elapsed = ss.remaining; }
+        ss.remaining = ss.remaining - elapsed;
+        ss.consumed = ss.consumed + elapsed;
+        ss.charged_at = now;
+        if (ss.remaining == 0) {
+            replenish_budget(ss, assigned, order, state, now);
+            # A long activation can have an immediately due replenishment.
+            if (@assigned == ss.high) {
+                ss.activation = now;
+                ss.charged_at = now;
+            }
+        }
+    }
+}
+
+fun sporadic_refresh(t: *Proc, now: u64) {
+    refresh_budget(?t.sporadic, ?t.sched_priority, ?t.sched_order, t.state, now);
+}
+fun sporadic_charge(t: *Proc, now: u64) {
+    charge_budget(?t.sporadic, ?t.sched_priority, ?t.sched_order, t.state, now);
+}
+fun sporadic_replenish(t: *Proc, now: u64) {
+    replenish_budget(?t.sporadic, ?t.sched_priority, ?t.sched_order, t.state, now);
+}
+
+fun scope_ready(owner: *Proc) u8 {
+    var i: u64 = 0;
+    for (i < MAX) {
+        val t: *Proc = ?table[i];
+        if (t.state == RUNNABLE && t.process_scope != 0 && t.leader == owner) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun scope_state(owner: *Proc) u64 {
+    if (owner.scope.active != nil) { ret RUNNING; }
+    if (scope_ready(owner) != 0) { ret RUNNABLE; }
+    ret BLOCKED;
+}
+
+fun configure_scope(owner: *Proc) {
+    val q: *ScopeSchedule = ?owner.scope;
+    q.policy = owner.sched_policy;
+    set_queue_priority(?q.priority, ?q.order, scheduling_priority(owner));
+    q.sporadic = Sporadic{};
+    if (q.policy == SCHED_SPORADIC) {
+        q.sporadic.high = owner.sporadic.high;
+        q.sporadic.low = owner.sporadic.low;
+        q.sporadic.period = owner.sporadic.period;
+        q.sporadic.budget = owner.sporadic.budget;
+        q.sporadic.maximum = owner.sporadic.maximum;
+        q.sporadic.remaining = q.sporadic.budget;
+        val state: u64 = scope_state(owner);
+        if (state != BLOCKED) {
+            q.sporadic.activation = sched_time();
+            if (state == RUNNING) { q.sporadic.charged_at = q.sporadic.activation; }
+        }
+    }
+}
+
+pub fun add_process_scope(t: *Proc, inherited: u8) {
+    val owner: *Proc = t.leader;
+    if (owner.scope.members == 0) { configure_scope(owner); }
+    owner.scope.members = owner.scope.members + 1;
+    scoped_threads = scoped_threads + 1;
+    t.process_scope = 1;
+    t.scope_inherited = inherited;
+    if (inherited != 0) {
+        val q: *ScopeSchedule = ?owner.scope;
+        if (q.policy == SCHED_SPORADIC) {
+            set_sporadic(t, q.sporadic.high, q.sporadic.low, q.sporadic.period, q.sporadic.budget, q.sporadic.maximum);
+        } or { set_scheduling(t, q.policy, q.priority); }
+    }
+}
+
+pub fun remove_process_scope(t: *Proc) {
+    if (t.process_scope == 0) { ret; }
+    val owner: *Proc = t.leader;
+    val q: *ScopeSchedule = ?owner.scope;
+    if (q.active == t) { q.active = nil; }
+    t.process_scope = 0; t.scope_inherited = 0;
+    q.members = q.members - 1;
+    scoped_threads = scoped_threads - 1;
+    if (q.members == 0) {
+        set_queue_priority(?q.priority, ?q.order, 0);
+        q.sporadic = Sporadic{}; q.policy = 0;
+    }
+    smp.kick();
+}
+
+# Process-directed policy changes affect the kernel context shared by
+# its process-scope members. Inherited local parameters follow it too.
+pub fun update_process_scope(owner: *Proc) {
+    if (owner.scope.members == 0) { ret; }
+    configure_scope(owner);
+    var i: u64 = 0;
+    for (i < MAX) {
+        val t: *Proc = ?table[i];
+        if (t.state != FREE && t.state != ZOMBIE && t.leader == owner && t.scope_inherited != 0) {
+            inherit_scheduling(t, owner);
+        }
+        i = i + 1;
+    }
+}
+
+fun scope_wake(t: *Proc) {
+    val owner: *Proc = t.leader;
+    val q: *ScopeSchedule = ?owner.scope;
+    if (q.active == nil && scope_ready(owner) == 0) {
+        q.order = next_schedule_order();
+        if (q.policy == SCHED_SPORADIC && q.priority == q.sporadic.high) { q.sporadic.activation = sched_time(); }
+    }
+}
+
+fun scope_charge(owner: *Proc, now: u64) {
+    val q: *ScopeSchedule = ?owner.scope;
+    if (q.policy == SCHED_SPORADIC) { charge_budget(?q.sporadic, ?q.priority, ?q.order, RUNNING, now); }
+}
+
+fun scope_switch_out(t: *Proc, now: u64) {
+    val owner: *Proc = t.leader;
+    val q: *ScopeSchedule = ?owner.scope;
+    if (q.policy == SCHED_SPORADIC) {
+        scope_charge(owner, now);
+        if (scope_ready(owner) == 0) { replenish_budget(?q.sporadic, ?q.priority, ?q.order, BLOCKED, now); }
+        q.sporadic.charged_at = 0;
+    }
+}
+
+fun scope_dispatch(t: *Proc, now: u64) {
+    val q: *ScopeSchedule = ?t.leader.scope;
+    q.active = t;
+    if (q.policy == SCHED_SPORADIC) {
+        refresh_budget(?q.sporadic, ?q.priority, ?q.order, RUNNING, now);
+        if (q.priority == q.sporadic.high) {
+            if (q.sporadic.activation == 0) { q.sporadic.activation = now; }
+            q.sporadic.charged_at = now;
+        }
+        q.sporadic.demoted = 0;
+    }
+}
+
+fun external_priority(t: *Proc) u64 {
+    if (t.process_scope != 0) { ret t.leader.scope.priority; }
+    ret t.sched_priority;
+}
+fun external_order(t: *Proc) u64 {
+    if (t.process_scope != 0) { ret t.leader.scope.order; }
+    ret t.sched_order;
+}
+fun same_scope(a: *Proc, b: *Proc) u8 {
+    ret (a.process_scope != 0 && b.process_scope != 0 && a.leader == b.leader)::u8;
+}
+
 var last: u64 = 0;      # round robin position
 var ticks: u64 = 0;
+var futex_order: u64 = 0;
 
 # per cpu: its scheduler loop's saved stack and the process it runs.
 # `cur` is the running process of the cpu inside the kernel (only one is,
@@ -161,12 +530,18 @@ var busy: [16]u64;
 var all: [16]u64;
 
 # a timer tick on cpu `c`: whoever runs there gets it
-pub fun account(c: u64) {
+pub fun account(c: u64, user: u8) {
     all[c] = all[c] + 1;
     val p: *Proc = running[c];
     if (p != nil) {
         process_of(p).cpu_ticks = process_of(p).cpu_ticks + 1;
+        p.thread_cpu_ticks = p.thread_cpu_ticks + 1;
+        val owner: *Proc = process_of(p);
+        if (user != 0) { owner.user_ticks = owner.user_ticks + 1; }
+        or { owner.system_ticks = owner.system_ticks + 1; }
         busy[c] = busy[c] + 1;
+        if (p.sched_policy == SCHED_SPORADIC) { sporadic_charge(p, sched_time()); }
+        if (p.process_scope != 0) { scope_charge(p.leader, sched_time()); }
     }
 }
 
@@ -183,8 +558,7 @@ pub fun check_pause() {
         val p: *Proc = process_of(cur);
         for (p.bulk_owner != 0 && p.bulk_owner != cur.pid) { sleep_on((?p.bulk_owner)::u64); }
         if (p.quiescing != 0 && p.quiescing != cur.pid) {
-            cur.state = RUNNABLE;
-            sched();
+            preempt();
         }
     }
 }
@@ -195,6 +569,8 @@ pub fun check_pause() {
 #[symbol("first_entry")]
 fun first_entry() {
     asm x86-64 {
+        lea rdi, [rsp + 512]
+        call first_user_entry
         call bkl_unlock
         jmp isr_return
     }
@@ -296,6 +672,10 @@ pub fun alloc() *Proc {
                 heap.free(p.kstack);
                 ret nil;
             }
+            p.nofile_soft = abi.MAX_HANDLES; p.nofile_hard = abi.MAX_HANDLES;
+            p.memlock_soft = 8 * 1024 * 1024; p.memlock_hard = p.memlock_soft;
+            p.data_soft = 0xFFFFFFFFFFFFFFFF; p.data_hard = p.data_soft;
+            p.virtual_soft = 0xFFFFFFFFFFFFFFFF; p.virtual_hard = 0xFFFFFFFFFFFFFFFF;
             p.pid = next_pid;
             next_pid = next_pid + 1;
             p.state = BLOCKED; # not runnable until start()
@@ -321,6 +701,8 @@ pub fun alloc_thread(p: *Proc) *Proc {
             if (t.kstack == 0) { ret nil; }
             t.pml4 = p.pml4;
             t.affinity = current_thread().affinity;
+            t.sig_mask = current_thread().sig_mask;
+            inherit_scheduling(t, current_thread());
             t.leader = p;
             t.pid = next_pid;
             next_pid = next_pid + 1;
@@ -338,6 +720,7 @@ pub fun alloc_thread(p: *Proc) *Proc {
 # wait on the futex word at addr (the caller checked its value) for up to
 # `ticks_left` ticks (0: for ever); 0, 1 when it timed out
 pub fun futex_wait(addr: u64, ticks_left: u64) u8 {
+    futex_order = futex_order + 1; cur.futex_order = futex_order;
     cur.futex = addr;
     cur.timed_out = 0;
     cur.wake_at = 0;
@@ -347,17 +730,36 @@ pub fun futex_wait(addr: u64, ticks_left: u64) u8 {
     ret cur.timed_out;
 }
 
+# Inspect the same private or shared wait queue used by FUTEX_WAKE.
+pub fun futex_has_waiters(p: *Proc, addr: u64) u8 {
+    var i: u64 = 0;
+    for (i < MAX) {
+        val t: *Proc = ?table[i];
+        if (t.state == BLOCKED && t.chan == CHAN_FUTEX && t.futex == addr &&
+            ((addr & 0x8000000000000000) != 0 || process_of(t) == p)) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
 # wake up to n threads of process p waiting on addr; how many
 pub fun futex_wake(p: *Proc, addr: u64, n: u64) u64 {
     var woke: u64 = 0;
-    var i: u64 = 0;
-    for (i < MAX && woke < n) {
-        val t: *Proc = ?table[i];
-        if (t.state == BLOCKED && t.chan == CHAN_FUTEX && t.futex == addr && process_of(t) == p) {
-            t.state = RUNNABLE;
-            woke = woke + 1;
+    for (woke < n) {
+        var chosen: *Proc = nil;
+        var index: u64 = 0;
+        for (index < MAX) {
+            val t: *Proc = ?table[index];
+            if (t.state == BLOCKED && t.chan == CHAN_FUTEX && t.futex == addr &&
+                ((addr & 0x8000000000000000) != 0 || process_of(t) == p)) {
+                if (n >= MAX) { make_runnable(t); woke = woke + 1; }
+                or (chosen == nil || t.sched_priority > chosen.sched_priority ||
+                    (t.sched_priority == chosen.sched_priority && t.futex_order < chosen.futex_order)) { chosen = t; }
+            }
+            index = index + 1;
         }
-        i = i + 1;
+        if (n >= MAX || chosen == nil) { brk; }
+        make_runnable(chosen); woke = woke + 1;
     }
     if (woke != 0) { smp.kick(); }
     ret woke;
@@ -383,7 +785,10 @@ pub fun end_other_threads() {
         val t: *Proc = ?table[i];
         if (t != cur && t.state != FREE && process_of(t) == p && t != p) {
             cleanup_resources(t);
+            clear_thread_signals(t);
+            remove_process_scope(t);
             heap.free(t.kstack);
+            set_scheduling(t, 0, 0);
             t.state = FREE;
             t.pid = 0;
         }
@@ -402,6 +807,7 @@ pub fun thread_exit() {
         t.state = BLOCKED;
         t.chan = 0xFFFFFFFFFFFFFFFF;
         sched();
+        ret; # SIGKILL woke the parked leader; normal signal delivery tears down.
     }
     t.state = ZOMBIE; # reaped by the scheduler once it is off its stack
     t.ppid = 0;
@@ -440,7 +846,7 @@ pub fun start(p: *Proc, rip: u64, rsp: u64, rdi: u64, rsi: u64, rdx: u64) {
     sp = sp - 8;
     @(sp::*u64) = 0x2;
     p.ksp = sp;
-    p.state = RUNNABLE;
+    make_runnable(p);
     smp.kick();
 }
 
@@ -461,19 +867,56 @@ pub fun start_copy(p: *Proc, f: *idt.Frame) {
     sp = sp - 8;
     @(sp::*u64) = 0x2;
     p.ksp = sp;
-    p.state = RUNNABLE;
+    make_runnable(p);
     smp.kick();
+}
+
+# A newly runnable thread joins the tail of its priority queue.
+fun make_runnable(t: *Proc) {
+    if (t.process_scope != 0) { scope_wake(t); }
+    t.state = RUNNABLE;
+    schedule_at_tail(t);
+    if (t.sched_policy == SCHED_SPORADIC && t.sched_priority == t.sporadic.high && t.sporadic.activation == 0) {
+        t.sporadic.activation = sched_time();
+    }
 }
 
 # give the cpu back to the scheduler loop; returns when picked again
 fun sched() {
     val p: *Proc = cur;
+    if (p.sched_policy == SCHED_SPORADIC) {
+        val now: u64 = sched_time();
+        sporadic_charge(p, now);
+        if (p.state != RUNNABLE) { sporadic_replenish(p, now); }
+        p.sporadic.charged_at = 0;
+    }
+    if (p.process_scope != 0) { scope_switch_out(p, sched_time()); }
     switch_to(?p.ksp, sched_ksp[smp.me()]);
 }
 
 pub fun yield() {
+    make_runnable(cur);
+    if (cur.process_scope != 0) { cur.leader.scope.order = next_schedule_order(); }
+    sched();
+}
+
+# A higher-priority thread preempts the running entity without moving it
+# behind other members of its FIFO queue.
+pub fun preempt() {
     cur.state = RUNNABLE;
     sched();
+}
+
+pub fun timer_preempt() {
+    if (cur.process_scope != 0) {
+        val q: *ScopeSchedule = ?cur.leader.scope;
+        if (q.policy != 1 && q.policy != SCHED_SPORADIC) { q.order = next_schedule_order(); }
+        if (cur.sched_policy != 1 && cur.sched_policy != SCHED_SPORADIC) { schedule_at_tail(cur); }
+        preempt();
+        ret;
+    }
+    if (cur.sched_policy == 1 || cur.sched_policy == SCHED_SPORADIC) { preempt(); }
+    or { yield(); }
 }
 
 # block until wakeup(chan)
@@ -483,12 +926,27 @@ pub fun sleep_on(chan: u64) {
     sched();
 }
 
+pub fun clock_changed() {
+    var i: u64 = 0;
+    for (i < MAX) {
+        if (table[i].state == BLOCKED && table[i].wake_at != 0) { make_runnable(?table[i]); }
+        i = i + 1;
+    }
+    smp.kick();
+}
+
+pub fun channel_waiting(channel: u64) u8 {
+    var i: u64 = 0;
+    for (i < MAX) { if (table[i].state == BLOCKED && table[i].chan == channel) { ret 1; } i = i + 1; }
+    ret 0;
+}
+
 pub fun wakeup(chan: u64) {
     var woke: u8 = 0;
     var i: u64 = 0;
     for (i < MAX) {
         if (table[i].state == BLOCKED && table[i].chan == chan) {
-            table[i].state = RUNNABLE;
+            make_runnable(?table[i]);
             woke = 1;
         }
         i = i + 1;
@@ -511,23 +969,53 @@ pub fun sleep_ticks(n: u64) {
 }
 
 # timer interrupt: wake sleepers whose time has come
+var timer_tick: fun();
+var timer_consumed: fun(u64);
+var have_timers: u8 = 0;
+pub fun set_timer_hooks(tick_hook: fun(), consumed_hook: fun(u64)) {
+    timer_tick = tick_hook; timer_consumed = consumed_hook; have_timers = 1;
+}
+
 pub fun tick() {
     ticks = ticks + 1;
+    val now: u64 = sched_time();
+    if (have_timers != 0) { timer_tick(); }
     if (ticks % apic.HZ == 0) { watch_memory(); }
     var i: u64 = 0;
     for (i < MAX) {
         val p: *Proc = ?table[i];
+        if (p.state != FREE && p.state != ZOMBIE && p.sched_policy == SCHED_SPORADIC) {
+            sporadic_refresh(p, now);
+        }
+        if (p.scope.members != 0 && p.scope.policy == SCHED_SPORADIC) {
+            val q: *ScopeSchedule = ?p.scope;
+            refresh_budget(?q.sporadic, ?q.priority, ?q.order, scope_state(p), now);
+        }
         if (p.state == BLOCKED && p.chan != CHAN_FUTEX && p.wake_at != 0 && p.wake_at <= ticks) {
-            p.state = RUNNABLE;
+            make_runnable(p);
             smp.kick();
         }
         if (p.state == BLOCKED && p.chan == CHAN_FUTEX && p.wake_at != 0 && p.wake_at <= ticks) {
             p.timed_out = 1;
-            p.state = RUNNABLE;
+            make_runnable(p);
             smp.kick();
+        }
+        if (p.state != FREE && p.state != ZOMBIE && p.leader == nil) {
+            var timer: u64 = 0;
+            for (timer < 2) {
+                var elapsed: u64 = p.user_ticks;
+                if (timer == 1) { elapsed = p.cpu_ticks; }
+                if (p.cpu_alarm_at[timer] != 0 && elapsed >= p.cpu_alarm_at[timer]) {
+                    p.cpu_alarm_at[timer] = 0;
+                    if (p.cpu_alarm_interval[timer] != 0 && elapsed <= 0xFFFFFFFFFFFFFFFF - p.cpu_alarm_interval[timer]) { p.cpu_alarm_at[timer] = elapsed + p.cpu_alarm_interval[timer]; }
+                    send(p, 26 + timer);
+                }
+                timer = timer + 1;
+            }
         }
         if (p.alarm_at != 0 && p.alarm_at <= ticks && p.state != FREE) {
             p.alarm_at = 0;
+            if (p.alarm_interval != 0) { p.alarm_at = ticks + p.alarm_interval; }
             send(p, abi.SIGALRM);
         }
         i = i + 1;
@@ -540,6 +1028,19 @@ fun default_ignored(sig: u64) u8 {
     ret 0;
 }
 
+# Blocked default-ignored signals remain available to sigwait and timers.
+fun ignored_for(p: *Proc, sig: u64) u8 {
+    if (p.sig_handler[sig] == abi.SIG_IGN) { ret 1; }
+    if (p.sig_handler[sig] != abi.SIG_DFL || default_ignored(sig) == 0) { ret 0; }
+    var i: u64 = 0;
+    for (i < MAX) {
+        val t: *Proc = ?table[i];
+        if (t.state != FREE && t.state != ZOMBIE && process_of(t) == p && (t.sig_mask & abi.sigbit(sig)) != 0) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
 # send `sig` to `p`. it is acted on when `p` next heads back to user mode;
 # a blocked call is woken to return E_INTR. SIGCONT resumes a stopped
 # process, SIGKILL any process
@@ -548,46 +1049,127 @@ pub fun send(p: *Proc, sig: u64) {
     if (sig == abi.SIGCONT || sig == abi.SIGKILL) {
         if (p.state == STOPPED) {
             p.state = p.stop_state;
-            if (p.state == RUNNING || p.state == FREE) { p.state = RUNNABLE; }
+            if (p.state == RUNNING || p.state == RUNNABLE || p.state == FREE) { make_runnable(p); }
             p.stop_state = 0;
             p.quiescing = 0;
+            if (sig == abi.SIGCONT) {
+                val parent: *Proc = find(p.ppid);
+                if (parent != nil && (parent.sig_flags[abi.SIGCHLD] & 1) == 0) {
+                    send_info(parent, abi.SIGCHLD, p.pid, p.uid, abi.SIGCONT, 6);
+                }
+            }
             var i: u64 = 0;
             for (i < MAX) {
-                if (table[i].leader == p && table[i].state == STOPPED) { table[i].state = RUNNABLE; }
+                if (table[i].leader == p && table[i].state == STOPPED) { make_runnable(?table[i]); }
                 i = i + 1;
             }
             smp.kick();
         }
         if (sig == abi.SIGCONT) {
             # a pending stop is cancelled by a continue
-            p.sig_pending = p.sig_pending & ~(abi.sigbit(abi.SIGSTOP) | abi.sigbit(abi.SIGTSTP));
+            p.process_signals.sig_pending = p.process_signals.sig_pending & ~(abi.sigbit(abi.SIGSTOP) | abi.sigbit(abi.SIGTSTP));
         }
     }
     if (sig == abi.SIGSTOP || sig == abi.SIGTSTP) {
-        p.sig_pending = p.sig_pending & ~abi.sigbit(abi.SIGCONT);
+        p.process_signals.sig_pending = p.process_signals.sig_pending & ~abi.sigbit(abi.SIGCONT);
     }
     val h: u64 = p.sig_handler[sig];
     if (sig != abi.SIGKILL && sig != abi.SIGSTOP) {
         if (h == abi.SIG_IGN) { ret; }
-        if (h == abi.SIG_DFL && default_ignored(sig) != 0) { ret; }
+        if (ignored_for(p, sig) != 0) { ret; }
     }
-    p.sig_pending = p.sig_pending | abi.sigbit(sig);
+    p.process_signals.sig_pending = p.process_signals.sig_pending | abi.sigbit(sig);
+    wakeup(p::u64);
     # a blocked call of any of its threads gives up (E_INTR)
-    if (interrupted(p) != 0) {
+    {
         var i: u64 = 0;
         for (i < MAX) {
             val t: *Proc = ?table[i];
-            if (t.state == BLOCKED && (t == p || t.leader == p) && t.chan != 0xFFFFFFFFFFFFFFFF) { t.state = RUNNABLE; }
+            if (t.state == BLOCKED && (t == p || t.leader == p) && (t.chan != 0xFFFFFFFFFFFFFFFF || sig == abi.SIGKILL)) { make_runnable(t); }
             i = i + 1;
         }
     }
 }
 
 # whether a signal waits that `p` will act on (so a blocking call should give up)
+fun enqueue_signal_state(p: *ThreadSignals, sig: u64, sender: u64, uid: u64, value: u64, code: u64) u64 {
+    if (p.signal_queue_count >= 128) { ret abi.err(abi.E_AGAIN); }
+    val event: *QueuedSignal = heap.zalloc($size_of(QueuedSignal)::u64)::*QueuedSignal;
+    if (event == nil) { ret abi.err(abi.E_AGAIN); }
+    event.signal = sig; event.sender = sender; event.uid = uid; event.value = value; event.code = code;
+    var at: **QueuedSignal = ?p.signal_queue;
+    for (@at != nil) { at = ?(@at).next; }
+    @at = event; p.signal_queue_count = p.signal_queue_count + 1;
+    ret 0;
+}
+fun enqueue_signal(p: *Proc, sig: u64, sender: u64, uid: u64, value: u64, code: u64) u64 { ret enqueue_signal_state(?p.process_signals, sig, sender, uid, value, code); }
+pub fun send_timer(p: *Proc, sig: u64, value: u64, id: u64) u64 {
+    if (ignored_for(p, sig) != 0) { if (sig == abi.SIGCONT) { send(p, sig); } ret 1; }
+    val result: u64 = enqueue_signal(p, sig, 0, 0, value, 0xFFFFFFFFFFFFFFFE);
+    if (abi.is_err(result) != 0) { ret result; }
+    var event: *QueuedSignal = p.process_signals.signal_queue;
+    for (event.next != nil) { event = event.next; }
+    event.timer = id;
+    send(p, sig); ret 0;
+}
+pub fun consume_signal_state(p: *ThreadSignals, sig: u64) {
+    var at: **QueuedSignal = ?p.signal_queue;
+    for (@at != nil && (@at).signal != sig) { at = ?(@at).next; }
+    if (@at != nil) {
+        val event: *QueuedSignal = @at;
+        if (event.timer != 0 && have_timers != 0) { timer_consumed(event.timer); }
+        p.sig_sender[sig] = event.sender; p.sig_uid[sig] = event.uid; p.sig_value[sig] = event.value; p.sig_code[sig] = event.code;
+        @at = event.next; heap.free(event::u64); p.signal_queue_count = p.signal_queue_count - 1;
+    }
+    var next: *QueuedSignal = p.signal_queue;
+    for (next != nil && next.signal != sig) { next = next.next; }
+    if (next == nil) { p.sig_pending = p.sig_pending & ~abi.sigbit(sig); }
+}
+pub fun consume_signal(p: *Proc, sig: u64) { consume_signal_state(?p.process_signals, sig); }
+pub fun discard_signal_state(p: *ThreadSignals, sig: u64) {
+    var at: **QueuedSignal = ?p.signal_queue;
+    for (@at != nil) {
+        val event: *QueuedSignal = @at;
+        if (event.signal == sig) { if (event.timer != 0 && have_timers != 0) { timer_consumed(event.timer); } @at = event.next; heap.free(event::u64); p.signal_queue_count = p.signal_queue_count - 1; }
+        or { at = ?event.next; }
+    }
+    p.sig_pending = p.sig_pending & ~abi.sigbit(sig);
+}
+pub fun discard_signal(p: *Proc, sig: u64) { discard_signal_state(?p.process_signals, sig); }
+pub fun send_info(p: *Proc, sig: u64, sender: u64, uid: u64, value: u64, code: u64) u64 {
+    if (sig == 0 || sig >= abi.NSIG) { ret abi.err(abi.E_INVAL); }
+    # Continuing a process is independent of catching/ignoring SIGCONT.
+    if (ignored_for(p, sig) != 0) { if (sig == abi.SIGCONT) { send(p, sig); } ret 0; }
+    if (sig >= 35) { val result: u64 = enqueue_signal(p, sig, sender, uid, value, code); if (abi.is_err(result) != 0) { ret result; } }
+    or ((p.process_signals.sig_pending & abi.sigbit(sig)) == 0) {
+        p.process_signals.sig_sender[sig] = sender; p.process_signals.sig_uid[sig] = uid; p.process_signals.sig_value[sig] = value; p.process_signals.sig_code[sig] = code;
+    }
+    send(p, sig); wakeup(p::u64); ret 0;
+}
+pub fun send_thread(t: *Proc, sig: u64, code: u64) {
+    val owner: *Proc = process_of(t);
+    if (sig == abi.SIGKILL || sig == abi.SIGSTOP || sig == abi.SIGCONT) { send(owner, sig); ret; }
+    if (owner.sig_handler[sig] == abi.SIG_IGN) { ret; }
+    if (sig >= 35) { if (abi.is_err(enqueue_signal_state(?t.thread_signals, sig, current().pid, current().euid, 0, code)) != 0) { ret; } }
+    or { t.thread_signals.sig_sender[sig] = current().pid; t.thread_signals.sig_uid[sig] = current().euid; t.thread_signals.sig_value[sig] = 0; t.thread_signals.sig_code[sig] = code; }
+    t.thread_signals.sig_pending = t.thread_signals.sig_pending | abi.sigbit(sig);
+    if (t.state == BLOCKED) { make_runnable(t); }
+    wakeup(owner::u64); smp.kick();
+}
+
+pub fun consume_thread_signal(t: *Proc, sig: u64) { consume_signal_state(?t.thread_signals, sig); }
+pub fun discard_thread_signal(t: *Proc, sig: u64) { discard_signal_state(?t.thread_signals, sig); }
+fun clear_thread_signals(t: *Proc) {
+    var event: *QueuedSignal = t.thread_signals.signal_queue;
+    for (event != nil) { val next: *QueuedSignal = event.next; heap.free(event::u64); event = next; }
+    t.thread_signals = ThreadSignals{};
+}
+
 pub fun interrupted(p: *Proc) u8 {
     val always: u64 = abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP);
-    if ((p.sig_pending & (~p.sig_mask | always)) != 0) { ret 1; }
-    ret 0;
+    val t: *Proc = current_thread();
+    if (t != nil && process_of(t) == p) { ret (((p.process_signals.sig_pending | t.thread_signals.sig_pending) & (~t.sig_mask | always)) != 0)::u8; }
+    ret ((p.process_signals.sig_pending & (~p.sig_mask | always)) != 0)::u8;
 }
 
 # send `sig` to every process of `group`; how many there were
@@ -615,19 +1197,30 @@ pub fun stop_self(sig: u64) {
     p.report_stop = 1;
     val parent: *Proc = find(p.ppid);
     if (parent != nil) {
-        send(parent, abi.SIGCHLD);
+        if ((parent.sig_flags[abi.SIGCHLD] & 1) == 0) { send_info(parent, abi.SIGCHLD, p.pid, p.uid, sig, 5); }
         wakeup(parent::u64);
     }
     sched();
 }
 
 # free everything a zombie still holds and its slot
+var map_cleanup: fun(*Proc);
+var have_map_cleanup: u8 = 0;
+pub fun set_map_cleanup(cleanup: fun(*Proc)) { map_cleanup = cleanup; have_map_cleanup = 1; }
+
 pub fun reap(p: *Proc) {
+    if (p.leader == nil && have_map_cleanup != 0) { map_cleanup(p); }
     cleanup_resources(p);
+    remove_process_scope(p);
+    clear_thread_signals(p);
+    var event: *QueuedSignal = p.process_signals.signal_queue;
+    for (event != nil) { val next: *QueuedSignal = event.next; heap.free(event::u64); event = next; }
+    p.process_signals.signal_queue = nil; p.process_signals.signal_queue_count = 0;
     heap.free(p.kstack);
     if (p.leader == nil) { heap.free(p.maps::u64); }
     p.maps = nil;
     p.maps_cap = 0;
+    set_scheduling(p, 0, 0);
     p.state = FREE;
     p.pid = 0;
 }
@@ -641,6 +1234,7 @@ pub fun exit(code: u64) {
     if (t != p) {
         # a thread ends the process: the process's slot becomes the zombie
         # its parent waits for; this thread's goes once it is off its stack
+        remove_process_scope(t);
         t.state = ZOMBIE;
         t.ppid = 0;
         t.leader = nil;
@@ -664,7 +1258,12 @@ pub fun exit(code: u64) {
     if (p.ppid != 0) {
         val parent: *Proc = find(p.ppid);
         if (parent != nil) {
-            send(parent, abi.SIGCHLD);
+            # SA_NOCLDWAIT and an explicitly ignored SIGCHLD do not retain
+            # waitable zombies. Default-ignored SIGCHLD still does.
+            if ((parent.sig_flags[abi.SIGCHLD] & 2) != 0 || parent.sig_handler[abi.SIGCHLD] == abi.SIG_IGN) { p.ppid = 0; }
+            var reason: u64 = 1; var status: u64 = (code >> 8) & 255;
+            if ((code & 127) != 0) { reason = 2; status = code & 127; }
+            send_info(parent, abi.SIGCHLD, p.pid, p.uid, status, reason);
             wakeup(parent::u64);
         }
     }
@@ -673,16 +1272,69 @@ pub fun exit(code: u64) {
 
 # run processes forever on cpu `me` (holding the big lock); idles in
 # cpu.wait, without the lock, when none can run
+# Realtime priority changes take effect at kernel return, rather than waiting
+# for the next timer tick. This includes waking a newly created pthread.
+fun eligible(t: *Proc, me: u64, current: *Proc) u8 {
+    if (t.state != RUNNABLE || (t.affinity != 0 && (t.affinity & (1u64 << me)) == 0)) { ret 0; }
+    val owner: *Proc = process_of(t);
+    if ((owner.quiescing != 0 && owner.quiescing != t.pid) || (owner.bulk_owner != 0 && owner.bulk_owner != t.pid)) { ret 0; }
+    if (t.process_scope != 0 && owner.scope.active != nil && owner.scope.active != current) { ret 0; }
+    ret 1;
+}
+
+pub fun higher_priority_ready() u8 {
+    if (realtime_count == 0) { ret 0; }
+    val t: *Proc = current_thread();
+    if (t == nil) { ret 0; }
+    val me: u64 = smp.me();
+    var i: u64 = 0;
+    for (i < MAX) {
+        val candidate: *Proc = ?table[i];
+        if (eligible(candidate, me, t) != 0) {
+            if (same_scope(candidate, t) != 0) {
+                if (candidate.sched_priority > t.sched_priority) { ret 1; }
+            } or (external_priority(candidate) > external_priority(t)) { ret 1; }
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+pub fun preemptible() u8 {
+    val t: *Proc = current_thread();
+    if (t == nil) { ret 1; }
+    if (t.sched_policy == SCHED_SPORADIC && t.sporadic.demoted != 0) { ret 1; }
+    if (t.sched_policy != 1 && t.sched_policy != SCHED_SPORADIC) { ret 1; }
+    if (t.process_scope != 0) {
+        val q: *ScopeSchedule = ?t.leader.scope;
+        if ((q.policy != 1 && q.policy != SCHED_SPORADIC) || q.sporadic.demoted != 0) { ret 1; }
+    }
+    ret higher_priority_ready();
+}
+
 pub fun scheduler(me: u64) {
     for {
         var picked: *Proc = nil;
         var n: u64 = 0;
-        for (n < MAX && picked == nil) {
+        for (n < MAX) {
             last = (last + 1) % MAX;
-            val owner: *Proc = process_of(?table[last]);
-            if (table[last].state == RUNNABLE && (table[last].affinity == 0 || (table[last].affinity & (1u64 << me)) != 0) && (owner.quiescing == 0 || owner.quiescing == table[last].pid) && (owner.bulk_owner == 0 || owner.bulk_owner == table[last].pid)) { picked = ?table[last]; }
+            val candidate: *Proc = ?table[last];
+            if (eligible(candidate, me, nil) != 0) {
+                if (picked == nil) { picked = candidate; }
+                or (same_scope(candidate, picked) != 0) {
+                    if (candidate.sched_priority > picked.sched_priority ||
+                        (candidate.sched_priority == picked.sched_priority && candidate.sched_order < picked.sched_order)) { picked = candidate; }
+                } or {
+                    val priority: u64 = external_priority(candidate);
+                    val best: u64 = external_priority(picked);
+                    if (priority > best || (priority == best && (priority != 0 || scoped_threads != 0) &&
+                        external_order(candidate) < external_order(picked))) { picked = candidate; }
+                }
+                if (realtime_count == 0 && scoped_threads == 0) { brk; }
+            }
             n = n + 1;
         }
+        if (picked != nil) { last = (picked::u64 - (?table[0])::u64) / $size_of(Proc)::u64; }
         if (picked == nil) {
             # nothing to run: a good moment to put dirty disk blocks on the disk
             if (me == 0 && have_idle != 0) { idle_work(); }
@@ -697,7 +1349,17 @@ pub fun scheduler(me: u64) {
         cur = picked;
         running[me] = picked;
         picked.state = RUNNING;
+        if (picked.sched_policy == SCHED_SPORADIC) {
+            val now: u64 = sched_time();
+            sporadic_refresh(picked, now);
+            if (picked.sched_priority == picked.sporadic.high) {
+                if (picked.sporadic.activation == 0) { picked.sporadic.activation = now; }
+                picked.sporadic.charged_at = now;
+            }
+            picked.sporadic.demoted = 0;
+        }
         val owner: *Proc = process_of(picked);
+        if (picked.process_scope != 0) { scope_dispatch(picked, sched_time()); }
         owner.on_cpu = owner.on_cpu + 1;
         cpu.wrmsr(0xC0000100, picked.fsbase); # FS base: the thread's own block
         gdt.set_rsp0(me, kstack_top(picked));
@@ -711,6 +1373,7 @@ pub fun scheduler(me: u64) {
         smp.user_space(me, 0);
         running[me] = nil;
         cur = nil;
+        if (owner.scope.active == picked) { owner.scope.active = nil; smp.kick(); }
         owner.on_cpu = owner.on_cpu - 1;
         if (owner.quiescing != 0 && owner.on_cpu == 0) { wakeup(owner::u64); }
         if (picked.state == ZOMBIE && picked.ppid == 0) { reap(picked); }

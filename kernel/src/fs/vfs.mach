@@ -7,6 +7,8 @@
 
 use abi:  sdk.abi;
 use heap: machos.mm.heap;
+use pmm: machos.mm.pmm;
+use vmm: machos.mm.vmm;
 use mem:  machos.kern.mem;
 use path: machos.fs.path;
 use ext2: machos.fs.ext2;
@@ -35,6 +37,8 @@ pub val DEV_TTY:     u64 = 4;  # + 0..5: tty1..tty6 (the console is tty1)
 pub val DEV_EVENTS:  u64 = 12; # /dev/events (kern/events.mach)
 pub val DEV_DISK:    u64 = 16; # + the AHCI disk index
 
+pub rec RamPage { next: *RamPage; offset: u64; physical: u64; }
+
 pub rec Node {
     kind:     u64; # abi.KIND_*
     size:     u64;
@@ -46,6 +50,8 @@ pub rec Node {
     loaded:   u8;  # FS_EXT2 directory: entries are in the tree
     cap:      u64; # FS_RAM file: heap buffer `data` of `cap` bytes
     data:     u64;
+    paged:    u8;
+    ram_pages: *RamPage;
     dev:      u64; # KIND_DEV: DEV_*
     mtime:    u64; # FS_RAM: last change (ext2 keeps its own in the inode)
     mode:     u64; # permission bits, 07777
@@ -53,6 +59,7 @@ pub rec Node {
     gid:      u64;
     parent:   *Node;
     child:    *Node; # first entry of a directory
+    hash_next: *Node;
     next:     *Node; # next entry in the parent
     opens:    u64;   # handles open on it
     unlinked: u8;    # out of the tree; freed at the last close
@@ -68,6 +75,23 @@ pub rec Node {
 }
 
 var root: *Node = nil;
+var child_index: [4096]*Node;
+
+fun child_bucket(dir: *Node, name: *u8, length: u64) u64 {
+    var hash: u64 = (dir::u64 >> 4) ^ 14695981039346656037;
+    var index: u64 = 0;
+    for (index < length) { hash = (hash ^ name[index]::u64) * 1099511628211; index = index + 1; }
+    ret hash & 4095;
+}
+
+fun unindex(nd: *Node) {
+    val bucket: u64 = child_bucket(nd.parent, ?nd.name[0], nd.name_len);
+    var link: **Node = ?child_index[bucket];
+    for (@link != nil && @link != nd) { link = ?(@link).hash_next; }
+    if (@link == nd) { @link = nd.hash_next; }
+    nd.hash_next = nil;
+}
+
 
 # /proc's contents come from kern/procfs.mach, which sits above the vfs:
 # it hands over its readers here at boot
@@ -224,6 +248,8 @@ pub fun path_of(nd: *Node, out: *u8) u64 {
 
 fun attach(dir: *Node, nd: *Node) {
     nd.parent = dir;
+    val bucket: u64 = child_bucket(dir, ?nd.name[0], nd.name_len);
+    nd.hash_next = child_index[bucket]; child_index[bucket] = nd;
     nd.next = nil;
     # keep entries in the order they came, so `ls` is stable
     if (dir.child == nil) {
@@ -236,6 +262,7 @@ fun attach(dir: *Node, nd: *Node) {
 }
 
 fun detach(nd: *Node) {
+    unindex(nd);
     val dir: *Node = nd.parent;
     if (dir.child == nd) {
         dir.child = nd.next;
@@ -386,10 +413,10 @@ pub fun child(dir: *Node, name: *u8, n: u64) *Node {
     val d: *Node = through(dir);
     if (d.fs == FS_PROC && proc_ready != 0) { proc_refresh(d); }
     load(d);
-    var c: *Node = d.child;
+    var c: *Node = child_index[child_bucket(d, name, n)];
     for (c != nil) {
-        if (c.name_len == n && mem.equal(?c.name[0], name, n) != 0) { ret through(c); }
-        c = c.next;
+        if (c.parent == d && c.name_len == n && mem.equal(?c.name[0], name, n) != 0) { ret through(c); }
+        c = c.hash_next;
     }
     ret nil;
 }
@@ -564,6 +591,7 @@ fun destroy(nd: *Node) {
     if (nd.fs == FS_EXT2 && nd.dead != 0) { ext2.release(nd.fsi, nd.ino); }
     if (nd.fs == FS_FAT && nd.dead != 0) { fat.free_data(nd.fatfs, nd.ino); }
     if (nd.fs == FS_EXFAT && nd.dead != 0) { exfat.free_data(nd.exfs, nd.ino, nd.xnochain, nd.size); }
+    free_ram_pages(nd);
     heap.free(nd.data);
     heap.free(nd::u64);
 }
@@ -665,6 +693,7 @@ fun drop_children(nd: *Node) {
     var c: *Node = nd.child;
     for (c != nil) {
         val next: *Node = c.next;
+        unindex(c);
         drop_children(c);
         heap.free(c.data);
         heap.free(c::u64);
@@ -766,6 +795,7 @@ pub fun rename(nd: *Node, dir: *Node, name: *u8, n: u64) u64 {
 }
 
 pub fun read(nd: *Node, off: u64, buf: u64, n: u64) u64 {
+    if (nd.fs == FS_RAM && nd.paged != 0) { ret read_paged(nd, off, buf, n); }
     if (nd.fs == FS_PROC) {
         if (proc_ready == 0) { ret 0; }
         ret proc_read(nd, off, buf, n);
@@ -805,6 +835,7 @@ fun reserve(nd: *Node, need: u64) u8 {
 # write at `off`, growing the file; returns bytes written or an error
 pub fun write(nd: *Node, off: u64, buf: u64, n: u64) u64 {
     if (off + n < off) { ret e(abi.E_INVAL); }
+    if (nd.fs == FS_RAM && nd.paged != 0) { ret write_paged(nd, off, buf, n); }
     if (nd.fs == FS_PROC) {
         if (proc_ready == 0) { ret e(abi.E_PERM); }
         ret proc_write(nd, buf, n);
@@ -838,6 +869,7 @@ pub fun write(nd: *Node, off: u64, buf: u64, n: u64) u64 {
 }
 
 pub fun truncate(nd: *Node) {
+    if (nd.fs == FS_RAM && nd.paged != 0) { resize(nd, 0); ret; }
     if (nd.fs == FS_PROC) { ret; }
     if (nd.fs == FS_EXT2) { ext2.truncate(nd.fsi, nd.ino); }
     if (nd.fs == FS_FAT) { fat.truncate(nd.fatfs, nd.parent.ino, nd.fidx, ?nd.ino, ?nd.size); }
@@ -847,4 +879,116 @@ pub fun truncate(nd: *Node) {
         exfat.truncate(nd.exfs, ?d, nd.fidx, ?nd.ino, ?nd.xnochain, ?nd.size);
     }
     nd.size = 0;
+}
+
+# Sparse, page-backed RAM files retain stable physical pages across growth.
+# mmap users can share these pages without exposing adjacent kernel heap data.
+var mapping_resize: fun(*Node, u64);
+var have_mapping_resize: u8 = 0;
+pub fun set_mapping_resize(callback: fun(*Node, u64)) { mapping_resize = callback; have_mapping_resize = 1; }
+fun free_ram_pages(nd: *Node) {
+    var page: *RamPage = nd.ram_pages;
+    for (page != nil) { val next: *RamPage = page.next; pmm.release(page.physical); heap.free(page::u64); page = next; }
+    nd.ram_pages = nil;
+}
+fun ram_page(nd: *Node, offset: u64, create: u8) *RamPage {
+    val base: u64 = offset & ~4095u64;
+    var at: **RamPage = ?nd.ram_pages;
+    for (@at != nil && (@at).offset < base) { at = ?(@at).next; }
+    if (@at != nil && (@at).offset == base) { ret @at; }
+    if (create == 0 || pmm.free_pages() <= 32) { ret nil; }
+    val entry: *RamPage = heap.zalloc($size_of(RamPage)::u64)::*RamPage;
+    if (entry == nil) { ret nil; }
+    entry.physical = pmm.alloc();
+    if (entry.physical == 0) { heap.free(entry::u64); ret nil; }
+    entry.offset = base; entry.next = @at; @at = entry; ret entry;
+}
+pub fun page_backed(nd: *Node) u64 {
+    if (nd.fs != FS_RAM || nd.kind != abi.KIND_FILE) { ret e(abi.E_NOTSUP); }
+    if (nd.paged != 0) { ret 0; }
+    var offset: u64 = 0;
+    for (offset < nd.size) {
+        val entry: *RamPage = ram_page(nd, offset, 1);
+        if (entry == nil) { free_ram_pages(nd); ret e(abi.E_NOMEM); }
+        var count: u64 = nd.size - offset; if (count > 4096) { count = 4096; }
+        mem.copy(vmm.phys_to_virt(entry.physical), nd.data + offset, count);
+        offset = offset + 4096;
+    }
+    heap.free(nd.data); nd.data = 0; nd.cap = 0; nd.paged = 1; ret 0;
+}
+pub fun shared_page(nd: *Node, offset: u64, physical: *u64) u64 {
+    val ready: u64 = page_backed(nd); if (abi.is_err(ready) != 0) { ret ready; }
+    if (offset >= nd.size) { ret e(abi.E_FAULT); }
+    val entry: *RamPage = ram_page(nd, offset, 1);
+    if (entry == nil) { ret e(abi.E_NOMEM); }
+    # Bytes beyond EOF are not file contents and must start zero in a new
+    # mapping, even if an earlier mapping wrote into its partial-page tail.
+    val base: u64 = offset & ~4095u64;
+    val valid: u64 = nd.size - base;
+    if (valid < 4096) { mem.fill(vmm.phys_to_virt(entry.physical) + valid, 0, 4096 - valid); }
+    @physical = entry.physical; ret 0;
+}
+fun read_paged(nd: *Node, off: u64, buf: u64, n: u64) u64 {
+    if (off >= nd.size) { ret 0; }
+    var count: u64 = nd.size - off; if (count > n) { count = n; }
+    var done: u64 = 0;
+    for (done < count) {
+        val at: u64 = off + done; var bytes: u64 = 4096 - (at & 4095);
+        if (bytes > count - done) { bytes = count - done; }
+        val entry: *RamPage = ram_page(nd, at, 0);
+        if (entry == nil) { mem.fill(buf + done, 0, bytes); }
+        or { mem.copy(buf + done, vmm.phys_to_virt(entry.physical) + (at & 4095), bytes); }
+        done = done + bytes;
+    }
+    ret count;
+}
+fun zero_paged(nd: *Node, start: u64, end: u64) {
+    var entry: *RamPage = nd.ram_pages;
+    for (entry != nil) {
+        var a: u64 = entry.offset; var b: u64 = a + 4096;
+        if (a < start) { a = start; } if (b > end) { b = end; }
+        if (b > a) { mem.fill(vmm.phys_to_virt(entry.physical) + a - entry.offset, 0, b - a); }
+        entry = entry.next;
+    }
+}
+fun write_paged(nd: *Node, off: u64, buf: u64, n: u64) u64 {
+    if (n == 0) { ret 0; }
+    if (off > nd.size) { zero_paged(nd, nd.size, off); }
+    var done: u64 = 0;
+    for (done < n) {
+        val at: u64 = off + done; var bytes: u64 = 4096 - (at & 4095);
+        if (bytes > n - done) { bytes = n - done; }
+        val entry: *RamPage = ram_page(nd, at, 1);
+        if (entry == nil) { if (done == 0) { ret e(abi.E_NOSPC); } brk; }
+        mem.copy(vmm.phys_to_virt(entry.physical) + (at & 4095), buf + done, bytes);
+        done = done + bytes;
+    }
+    if (off + done > nd.size) { nd.size = off + done; }
+    nd.mtime = clock.now(); ret done;
+}
+pub fun resize(nd: *Node, size: u64) u64 {
+    if (nd.kind != abi.KIND_FILE) { ret e(abi.E_INVAL); }
+    if (nd.fs != FS_RAM) { ret e(abi.E_NOTSUP); }
+    val ready: u64 = page_backed(nd); if (abi.is_err(ready) != 0) { ret ready; }
+    if (have_mapping_resize != 0 && size < nd.size) { mapping_resize(nd, size); }
+    if (size > nd.size) { zero_paged(nd, nd.size, size); }
+    if (size < nd.size) {
+        val keep: u64 = (size + 4095) & ~4095u64;
+        zero_paged(nd, size, keep);
+        var at: **RamPage = ?nd.ram_pages;
+        for (@at != nil) {
+            val entry: *RamPage = @at;
+            if (entry.offset >= keep) {
+                @at = entry.next; pmm.release(entry.physical); heap.free(entry::u64);
+            } or { at = ?entry.next; }
+        }
+    }
+    nd.size = size; nd.mtime = clock.now(); ret 0;
+}
+
+# Unnamed RAM files back System V shared segments without directory entries.
+pub fun anonymous_file() *Node {
+    val node: *Node = new_node(abi.KIND_FILE, FS_RAM, "", 0);
+    if (node != nil) { node.unlinked = 1; node.paged = 1; }
+    ret node;
 }

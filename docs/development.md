@@ -16,7 +16,7 @@ tools/build.sh release
 tools/run.sh release
 ```
 
-`tools/build.sh` compiles the kernel, userland, and Machboot. Image assembly runs `tools/wiki.py` to compile the `docs/` pages into the preinstalled wiki package; edit the Markdown sources rather than generated files. `tools/run.sh` assembles or refreshes a development disk and boots it in QEMU. `tools/run.sh release --fresh` creates a fresh development disk, discarding changes made inside that image.
+`tools/build.sh` compiles the kernel, userland, and Machboot. Image assembly runs `tools/wiki.py` to compile the `docs/` pages. Stock command pages are assigned to the packages that own their commands; the `wiki` package keeps shared guides. Edit the Markdown sources rather than generated files. `tools/run.sh` assembles or refreshes a development disk and boots it in QEMU. `tools/run.sh release --fresh` creates a fresh development disk, discarding changes made inside that image.
 
 The normal development image is `out/release/disk.img` for a release build, or `out/debug/disk.img` for a debug build. Component binaries also have their own output directories.
 
@@ -47,6 +47,10 @@ python3 tools/test.py -p release
 Named tests run focused scenarios; no names selects the full suite. The runner builds the selected profile, boots QEMU guests, drives their serial consoles, and checks output. Some scenarios require an earlier scenario's disk, so select related setup and follow-up tests together.
 
 Logs and JSON results are saved under `out/headless/`. Test disks are separate from the interactive development disk. Tests that install or repair filesystems use disposable images.
+
+The optional [upstream POSIX suite](posix-testing.md) cross-builds C interface
+checks and runs them in a guest through `tools/posix.py`. It has its own
+reports and configurable limits.
 
 Documentation-only changes need checks for links, formatting, and command accuracy rather than a full OS test run.
 

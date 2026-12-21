@@ -1,0 +1,163 @@
+# Named POSIX semaphores: a shared counter page plus namespace/open records.
+# Generic libc semaphore operations use the page directly and shared futexes.
+# All namespace/refcount operations hold the global kernel lock.
+use abi: sdk.abi;
+use proc: machos.kern.proc;
+use mmap: machos.kern.mmap;
+use vmm: machos.mm.vmm;
+use pmm: machos.mm.pmm;
+use heap: machos.mm.heap;
+use mem: machos.kern.mem;
+
+rec Open { next: *Open; pid: u64; address: u64; count: u64; }
+rec Object {
+    name: [256]u8; length: u64; linked: u8;
+    uid: u64; gid: u64; mode: u64; page: u64; opens: *Open;
+}
+var objects: [256]*Object;
+fun valid(name: *u8, length: u64) u64 {
+    if (length < 2 || name[0] != 47) { ret abi.err(abi.E_INVAL); }
+    if (length > 255) { ret abi.err(abi.E_NAMETOOLONG); }
+    var i: u64 = 1;
+    for (i < length) { if (name[i] == 47 || name[i] == 0) { ret abi.err(abi.E_INVAL); } i = i + 1; }
+    ret 0;
+}
+fun same(o: *Object, name: *u8, length: u64) u8 {
+    if (o.length != length) { ret 0; }
+    var i: u64 = 0;
+    for (i < length) { if (o.name[i] != name[i]) { ret 0; } i = i + 1; }
+    ret 1;
+}
+fun collect(index: u64) {
+    val o: *Object = objects[index];
+    if (o != nil && o.linked == 0 && o.opens == nil) {
+        pmm.release(o.page); heap.free(o::u64); objects[index] = nil;
+    }
+}
+fun attach(o: *Object, p: *proc.Proc) u64 {
+    var existing: *Open = o.opens;
+    for (existing != nil) {
+        if (existing.pid == p.pid) {
+            if (existing.count == 0x7FFFFFFF) { ret abi.err(abi.E_MFILE); }
+            existing.count = existing.count + 1; ret existing.address;
+        }
+        existing = existing.next;
+    }
+    val entry: *Open = heap.zalloc($size_of(Open)::u64)::*Open;
+    if (entry == nil) { ret abi.err(abi.E_NOMEM); }
+    # Reserve virtual space without allocating an independent counter page.
+    val address: u64 = mmap.mmap(p, 0, 4096, abi.PROT_READ | abi.PROT_WRITE, abi.MAP_PRIVATE | abi.MAP_ANONYMOUS, nil, 0);
+    if (abi.is_err(address) != 0) { heap.free(entry::u64); ret address; }
+    if (vmm.map(p.pml4, address, o.page, vmm.U | vmm.W | vmm.NX | vmm.SHARED) == 0) {
+        mmap.munmap(p, address, 4096); heap.free(entry::u64); ret abi.err(abi.E_NOMEM);
+    }
+    pmm.share(o.page); p.pages = p.pages + 1;
+    entry.pid = p.pid; entry.address = address; entry.count = 1;
+    entry.next = o.opens; o.opens = entry;
+    ret address;
+}
+pub fun open(name: *u8, length: u64, flags: u64, mode: u64, value: u64) u64 {
+    val check: u64 = valid(name, length);
+    if (abi.is_err(check) != 0) { ret check; }
+    if ((flags & ~(abi.O_CREATE | abi.O_EXCL)) != 0) { ret abi.err(abi.E_INVAL); }
+    val p: *proc.Proc = proc.current(); var free: u64 = 256; var i: u64 = 0;
+    for (i < 256) {
+        val o: *Object = objects[i];
+        if (o == nil) { if (free == 256) { free = i; } }
+        or (o.linked != 0 && same(o, name, length) != 0) {
+            if ((flags & (abi.O_CREATE | abi.O_EXCL)) == (abi.O_CREATE | abi.O_EXCL)) { ret abi.err(abi.E_EXIST); }
+            var permissions: u64 = o.mode & 7;
+            if (p.euid == o.uid) { permissions = (o.mode >> 6) & 7; }
+            or (p.egid == o.gid) { permissions = (o.mode >> 3) & 7; }
+            if (p.euid != 0 && (permissions & 6) != 6) { ret abi.err(abi.E_ACCES); }
+            ret attach(o, p);
+        }
+        i = i + 1;
+    }
+    if ((flags & abi.O_CREATE) == 0) { ret abi.err(abi.E_NOENT); }
+    if (value > 0x7FFFFFFF) { ret abi.err(abi.E_INVAL); }
+    if (free == 256) { ret abi.err(abi.E_NFILE); }
+    val o: *Object = heap.zalloc($size_of(Object)::u64)::*Object;
+    if (o == nil) { ret abi.err(abi.E_NOMEM); }
+    if (pmm.free_pages() > 32) { o.page = pmm.alloc(); }
+    if (o.page == 0) { heap.free(o::u64); ret abi.err(abi.E_NOMEM); }
+    @(vmm.phys_to_virt(o.page)::*u32) = value::u32;
+    o.uid = p.euid; o.gid = p.egid; o.mode = mode & ~p.umask & 0x1FF;
+    o.length = length; mem.copy((?o.name[0])::u64, name::u64, length);
+    val address: u64 = attach(o, p);
+    if (abi.is_err(address) != 0) { pmm.release(o.page); heap.free(o::u64); ret address; }
+    o.linked = 1; objects[free] = o; ret address;
+}
+pub fun close(address: u64) u64 {
+    val p: *proc.Proc = proc.current(); var i: u64 = 0;
+    for (i < 256) {
+        val o: *Object = objects[i];
+        if (o != nil) {
+            var at: **Open = ?o.opens;
+            for (@at != nil) {
+                val entry: *Open = @at;
+                if (entry.pid == p.pid && entry.address == address) {
+                    if (entry.count > 1) { entry.count = entry.count - 1; ret 0; }
+                    val result: u64 = mmap.munmap(p, address, 4096);
+                    if (abi.is_err(result) != 0) { ret result; }
+                    @at = entry.next; heap.free(entry::u64); collect(i); ret 0;
+                }
+                at = ?entry.next;
+            }
+        }
+        i = i + 1;
+    }
+    ret abi.err(abi.E_INVAL);
+}
+pub fun unlink(name: *u8, length: u64) u64 {
+    val check: u64 = valid(name, length); if (abi.is_err(check) != 0) { ret check; }
+    var i: u64 = 0;
+    for (i < 256) {
+        val o: *Object = objects[i];
+        if (o != nil && o.linked != 0 && same(o, name, length) != 0) {
+            # The namespace has sticky-directory ownership semantics.
+            if (proc.current().euid != 0 && proc.current().euid != o.uid) { ret abi.err(abi.E_ACCES); }
+            o.linked = 0; collect(i); ret 0;
+        }
+        i = i + 1;
+    }
+    ret abi.err(abi.E_NOENT);
+}
+# The address-space teardown releases mapping refs separately. This removes
+# open records even when exec has already installed a new address space.
+pub fun clear(pid: u64) {
+    var i: u64 = 0;
+    for (i < 256) {
+        val o: *Object = objects[i];
+        if (o != nil) {
+            var at: **Open = ?o.opens;
+            for (@at != nil) {
+                val entry: *Open = @at;
+                if (entry.pid == pid) { @at = entry.next; heap.free(entry::u64); }
+                or { at = ?entry.next; }
+            }
+            collect(i);
+        }
+        i = i + 1;
+    }
+}
+pub fun fork(parent: u64, child: u64) u64 {
+    var i: u64 = 0;
+    for (i < 256) {
+        val o: *Object = objects[i];
+        if (o != nil) {
+            var old: *Open = o.opens;
+            for (old != nil) {
+                if (old.pid == parent) {
+                    val entry: *Open = heap.alloc($size_of(Open)::u64)::*Open;
+                    if (entry == nil) { clear(child); ret abi.err(abi.E_NOMEM); }
+                    @entry = @old; entry.pid = child; entry.next = o.opens; o.opens = entry;
+                    brk;
+                }
+                old = old.next;
+            }
+        }
+        i = i + 1;
+    }
+    ret 0;
+}

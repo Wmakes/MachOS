@@ -42,6 +42,16 @@ Trusted public keys live in `/etc/mpm/keys`. Do not replace these files merely t
 
 `--allow-unsigned` explicitly permits unsigned local archives. It does not make an invalid signature valid. `--force` permits overwriting unowned files; it does not take files away from another package.
 
+## Package documentation
+
+`wiki` reads pages supplied by installed packages. Each stock command package owns the pages for its commands; the `wiki` package owns the shared guides and reader. Optional packages may include a rendered page (`/usr/share/wiki/NAME.txt`), its link list (`NAME.links`), and an index fragment (`/usr/share/wiki/index.d/PACKAGE.tsv`). MPM installs and removes those files with their package, so `wiki NAME` and the topic list follow what is installed.
+
+The optional packages build script renders its Markdown wiki sources into those files. The stock groups still contain several commands; their separate wiki indexes let a command move into a smaller package without changing the wiki reader or shared index. When an optional package gains or changes documentation, bump its package version before publishing a new archive.
+
+## Stock package groups
+
+Each stock package has a wiki topic that describes its contents. The groups are [machos-base](packages/machos-base.md), [machos-kernel](packages/machos-kernel.md), [machos-boot](packages/machos-boot.md), [coreutils](packages/coreutils.md), [netutils](packages/netutils.md), [diskutils](packages/diskutils.md), [sysutils](packages/sysutils.md), [accounts](accounts.md), [editors](packages/editors.md), [installer](packages/installer.md), and [wiki](commands/wiki.md).
+
 ## Update the system
 
 ```sh

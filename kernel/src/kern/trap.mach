@@ -109,7 +109,7 @@ fun user_fault(f: *idt.Frame, fault_address: u64) {
     if (f.vector == 0 || f.vector == 16 || f.vector == 19) { sig = abi.SIGFPE; }
     or (f.vector == 6) { sig = abi.SIGILL; }
     or (f.vector == 3 || f.vector == 1) { sig = abi.SIGTRAP; }
-    or (f.vector == 17) { sig = abi.SIGBUS; }
+    or (f.vector == 17 || (f.vector == 14 && mmap.bus_fault(proc.current(), fault_address) != 0)) { sig = abi.SIGBUS; }
     signal.fault(sig); # ends the program unless it has a handler for sig
 }
 
@@ -136,6 +136,14 @@ fun isr_dispatch(f: *idt.Frame) {
     if (f.vector < 32) { proc.check_pause(); }
     dispatch(f, fault_address);
     smp.unlock();
+}
+
+# A newly scheduled thread or fork child can already have a pending
+# signal. Deliver it at the first return to userspace as on later returns.
+#[symbol("first_user_entry")]
+fun first_user_entry(f: *idt.Frame) {
+    proc.check_pause();
+    signal.deliver(f);
 }
 
 # IRET faults on noncanonical user return addresses while still in ring 0.
@@ -170,7 +178,7 @@ fun dispatch(f: *idt.Frame, fault_address: u64) {
     if (f.vector == apic.SPURIOUS_VECTOR) { ret; } # no eoi for spurious
     var preempt: u8 = 0;
     if (f.vector == apic.TIMER_VECTOR) {
-        proc.account(smp.me());
+        proc.account(smp.me(), ((f.cs & 3) == 3)::u8);
         if (smp.me() == 0) { # the clock counts on one cpu; every cpu preempts
             proc.tick();
             xhci.poll(proc.uptime_ticks());
@@ -195,6 +203,6 @@ fun dispatch(f: *idt.Frame, fault_address: u64) {
         # frame may be discarded by exec/exit and never reach EOI later.
         proc.check_pause();
         signal.deliver(f);
-        if (preempt != 0) { proc.yield(); }
+        if (preempt != 0 && proc.preemptible() != 0) { proc.timer_preempt(); }
     }
 }

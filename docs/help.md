@@ -53,6 +53,6 @@ wiki --list | grep network
 
 ## Package and files
 
-The removable `wiki` package owns `/bin/wiki` and the compiled pages under `/usr/share/wiki`. Package updates keep the reader and its documentation together. A missing-documentation error means the installed topic index or page files need to be restored from that package.
+The removable `wiki` package owns `/bin/wiki`, the shared guides, and the core topic index. Each stock command package owns its command pages; optional packages can add their own pages. Installing or removing a package updates the topics `wiki` can browse without replacing the core index. If a topic is missing, check that its owning package is installed and its files are intact.
 
 Run `wiki --help` for a short command summary.
