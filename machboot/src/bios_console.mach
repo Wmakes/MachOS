@@ -1,0 +1,141 @@
+# BIOS text console and keyboard. The menu itself is shared with UEFI.
+use bios: machboot.bios;
+
+pub rec Key { scan: u16; ch: u16; }
+pub val SCAN_UP: u16 = 1;
+pub val SCAN_DOWN: u16 = 2;
+pub val SCAN_ESC: u16 = 0x17;
+pub val BLACK: u64 = 0;
+pub val LIGHTGRAY: u64 = 7;
+pub val DARKGRAY: u64 = 8;
+pub val LIGHTMAGENTA: u64 = 13;
+pub val WHITE: u64 = 15;
+pub val LIGHTRED: u64 = 12;
+
+var x: u64 = 0;
+var y: u64 = 0;
+var height: u64 = 25;
+var attr: u16 = 0x0700;
+
+pub fun screen(cols: *u64, rows: *u64) {
+    @bios.regs = bios.Registers{eax: 3};
+    bios.call(0x10);
+    @bios.regs = bios.Registers{eax: 0x1112};
+    bios.call(0x10);
+    height = (@(0x484::*u8))::u64 + 1;
+    if (height < 25 || height > 50) { height = 25; }
+    @cols = 80;
+    @rows = height;
+}
+
+pub fun color(fg: u64, bg: u64) { attr = ((fg | (bg << 4)) << 8)::u16; }
+
+pub fun clear() {
+    val video: *u16 = 0xb8000::*u16;
+    var i: u64 = 0;
+    for (i < 80 * height) { video[i] = attr | 32; i = i + 1; }
+    x = 0; y = 0;
+}
+
+pub fun at(col: u64, row: u64) {
+    x = col;
+    y = row;
+    if (x >= 80) { x = 79; }
+    if (y >= height) { y = height - 1; }
+}
+
+pub fun cursor(on: u8) {
+    @bios.regs = bios.Registers{eax: 0x200, edx: ((y << 8) | x)::u32};
+    bios.call(0x10);
+    var shape: u32 = 0x2000;
+    if (on != 0) { shape = 0x0607; }
+    @bios.regs = bios.Registers{eax: 0x100, ecx: shape};
+    bios.call(0x10);
+}
+
+pub fun putc(c: u8) {
+    if (c == 13) { x = 0; ret; }
+    if (c == 10) { x = 0; y = y + 1; }
+    or {
+        if (y < height && x < 80) { @((0xb8000 + (y * 80 + x) * 2)::*u16) = attr | c::u16; }
+        x = x + 1;
+        if (x == 80) { x = 0; y = y + 1; }
+    }
+    if (y >= height) {
+        val video: *u16 = 0xb8000::*u16;
+        var i: u64 = 0;
+        for (i < (height - 1) * 80) { video[i] = video[i + 80]; i = i + 1; }
+        for (i < height * 80) { video[i] = attr | 32; i = i + 1; }
+        y = height - 1;
+    }
+}
+
+pub fun putn(s: *u8, n: u64) {
+    var i: u64 = 0;
+    for (i < n) { putc(s[i]); i = i + 1; }
+}
+
+pub fun puts(s: *u8) {
+    var i: u64 = 0;
+    for (s[i] != 0) { putc(s[i]); i = i + 1; }
+}
+
+pub fun dec(v: u64) {
+    var b: [20]u8;
+    var n: u64 = 0;
+    for {
+        b[n] = (v % 10)::u8 + 48;
+        n = n + 1; v = v / 10;
+        if (v == 0) { brk; }
+    }
+    for (n > 0) { n = n - 1; putc(b[n]); }
+}
+
+pub fun stall(us: u64) {
+    @bios.regs = bios.Registers{eax: 0x8600, ecx: (us >> 16)::u32, edx: (us & 0xffff)::u32};
+    bios.call(0x15);
+}
+
+fun decode(k: *Key) {
+    val ax: u32 = bios.regs.eax;
+    k.ch = (ax & 255)::u16;
+    k.scan = 0;
+    if (k.ch == 27) { k.scan = SCAN_ESC; }
+    or (k.ch == 0 || k.ch == 0xe0) {
+        k.ch = 0;
+        val scan: u32 = (ax >> 8) & 255;
+        if (scan == 0x48) { k.scan = SCAN_UP; }
+        or (scan == 0x50) { k.scan = SCAN_DOWN; }
+    }
+}
+
+pub fun poll_key(k: *Key) u8 {
+    @bios.regs = bios.Registers{eax: 0x100};
+    bios.call(0x16);
+    if ((bios.regs.flags & 0x40) != 0) { ret 0; }
+    wait_key(k);
+    ret 1;
+}
+
+pub fun wait_key(k: *Key) {
+    @bios.regs = bios.Registers{};
+    bios.call(0x16);
+    decode(k);
+}
+
+pub fun restart() {
+    # The keyboard controller's reset pulse is also supported by BIOS PCs
+    # without APM. Do not return to a partly initialized bootstrap.
+    asm x86-64 { mov al, 0xfe; out 0x64, al; }
+}
+
+pub fun poweroff() {
+    @bios.regs = bios.Registers{eax: 0x5301};
+    bios.call(0x15);
+    @bios.regs = bios.Registers{eax: 0x530e, ebx: 0, ecx: 0x102};
+    bios.call(0x15);
+    @bios.regs = bios.Registers{eax: 0x5307, ebx: 1, ecx: 3};
+    bios.call(0x15);
+}
+
+pub fun firmware_setup() *u8 { ret "UEFI firmware setup is unavailable in BIOS mode\0"; }

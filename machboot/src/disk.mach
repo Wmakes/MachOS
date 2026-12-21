@@ -1,12 +1,14 @@
 # disks through the firmware's Block I/O protocol, and their GPT partitions
 
-use efi: machboot.efi;
+use fw: machboot.firmware;
+$if ($mach.build.sys == $mach.sys.uefi) { use efi: machboot.efi; }
 
 pub val MAX_DISKS: u64 = 16;
 pub val MAX_PARTS: u64 = 64;
 
 pub rec Disk {
-    bio:   *efi.BlockIo;
+    handle: u64;
+    read_blocks: fun(u64, u64, u64, u64) u8;
     bsize: u64;   # bytes per block (512 or 4096)
     last:  u64;   # the last block
 }
@@ -31,7 +33,7 @@ val BOUNCE: u64 = 65536;
 # n bytes at byte offset `off` of the disk into dst
 pub fun read(d: *Disk, off: u64, n: u64, dst: u64) u8 {
     if (bounce == 0) {
-        bounce = efi.alloc_pages(BOUNCE / 4096, 0);
+        bounce = fw.alloc_pages(BOUNCE / 4096, 0);
         if (bounce == 0) { ret 0; }
     }
     var done: u64 = 0;
@@ -43,7 +45,7 @@ pub fun read(d: *Disk, off: u64, n: u64, dst: u64) u8 {
         if (want > BOUNCE) { want = BOUNCE; }
         val blocks: u64 = (want + d.bsize - 1) / d.bsize;
         if (lba + blocks - 1 > d.last) { ret 0; }
-        if (efi.failed(d.bio.read(d.bio, d.bio.media.media_id, lba, blocks * d.bsize, bounce)) != 0) { ret 0; }
+        if (d.read_blocks(d.handle, lba, blocks, bounce) == 0) { ret 0; }
         var k: u64 = blocks * d.bsize - skip;
         if (k > n - done) { k = n - done; }
         var i: u64 = 0;
@@ -99,6 +101,23 @@ fun scan_gpt(d: *Disk) {
     }
 }
 
+pub fun add(handle: u64, bsize: u64, last: u64, reader: fun(u64, u64, u64, u64) u8) *Disk {
+    if (ndisks >= MAX_DISKS) { ret nil; }
+    val d: *Disk = ?disks[ndisks];
+    d.handle = handle;
+    d.bsize = bsize;
+    d.last = last;
+    d.read_blocks = reader;
+    ndisks = ndisks + 1;
+    scan_gpt(d);
+    ret d;
+}
+
+$if ($mach.build.sys == $mach.sys.uefi) {
+fun uefi_read(handle: u64, lba: u64, blocks: u64, dst: u64) u8 {
+    val b: *efi.BlockIo = handle::*efi.BlockIo;
+    ret (efi.failed(b.read(b, b.media.media_id, lba, blocks * b.media.block_size::u64, dst)) == 0)::u8;
+}
 # every whole disk the firmware knows, and their partitions
 pub fun scan() {
     var g: efi.Guid;
@@ -115,7 +134,8 @@ pub fun scan() {
             val m: *efi.Media = b.media;
             if (m.logical == 0 && m.present != 0 && m.block_size >= 512 && m.block_size <= 4096) {
                 val d: *Disk = ?disks[ndisks];
-                d.bio = b;
+                d.handle = bio;
+                d.read_blocks = uefi_read;
                 d.bsize = m.block_size::u64;
                 d.last = m.last_block;
                 ndisks = ndisks + 1;
@@ -124,6 +144,8 @@ pub fun scan() {
         }
         i = i + 1;
     }
+}
+
 }
 
 pub fun same(a: *u8, b: *u8, n: u64) u8 {
@@ -135,6 +157,7 @@ pub fun same(a: *u8, b: *u8, n: u64) u8 {
     ret 1;
 }
 
+$if ($mach.build.sys == $mach.sys.uefi) {
 # the partition machboot was loaded from (its device path's hard-drive
 # node gives the start block and, on GPT, the partition GUID), or nil
 pub fun boot_partition() *Part {
@@ -169,4 +192,5 @@ pub fun boot_partition() *Part {
         guard = guard + 1;
     }
     ret nil;
+}
 }

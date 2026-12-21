@@ -3,7 +3,9 @@
 # EFI partition it was loaded from (FAT, through the firmware), as on the
 # live ISO
 
-use efi:  machboot.efi;
+use fw: machboot.firmware;
+$if ($mach.build.sys == $mach.sys.uefi) { use efi: machboot.efi; }
+$or { use bios_disk: machboot.bios_disk; use iso: machboot.iso9660; use bios_request: machboot.bios_request; }
 use disk: machboot.disk;
 use ext2: machboot.ext2;
 use request: sdk.bootrequest;
@@ -27,6 +29,7 @@ fun usable(p: *disk.Part) u8 {
 
 # pick where files come from. the description of it for the menu into
 # `where` (a short string)
+$if ($mach.build.sys == $mach.sys.uefi) {
 pub fun init() {
     disk.scan();
     val boot: *disk.Part = disk.boot_partition();
@@ -85,6 +88,22 @@ fun esp() u8 {
     ret 1;
 }
 
+} $or {
+pub fun init() {
+    val d: *disk.Disk = bios_disk.open();
+    if (d == nil) { ret; }
+    if (iso.open(d) != 0) { ret; }
+    var i: u64 = 0;
+    for (i < disk.nparts) {
+        val p: *disk.Part = ?disk.parts[i];
+        if (p.disk == d && usable(p) != 0) {
+            root = p; on_root = 1; ret;
+        }
+        i = i + 1;
+    }
+}
+}
+
 # a whole file into fresh pages; 0 if it cannot be read. `extra` more bytes
 # (zeroed) follow it, for a NUL at the end of text
 pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
@@ -92,13 +111,14 @@ pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
         var ino: ext2.Inode;
         if (ext2.lookup(?fs, path, ?ino) == 0) { ret 0; }
         if ((ino.mode & 0xF000) != 0x8000) { ret 0; }
-        val a: u64 = efi.alloc_pages((ino.size + extra + 4095) / 4096 + 1, 0);
+        val a: u64 = fw.alloc_pages((ino.size + extra + 4095) / 4096 + 1, 0);
         if (a == 0) { ret 0; }
         if (ext2.read_file(?fs, ?ino, 0, ino.size, a) == 0) { ret 0; }
         @addr = a;
         @len = ino.size;
         ret 1;
     }
+    $if ($mach.build.sys == $mach.sys.uefi) {
     if (esp() == 0) { ret 0; }
     # the firmware wants \\boot\\kernel.elf in UTF-16
     var name: [256]u16;
@@ -117,7 +137,7 @@ pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
     f.set_pos(f, 0xFFFFFFFFFFFFFFFF);
     f.get_pos(f, ?size);
     f.set_pos(f, 0);
-    val a: u64 = efi.alloc_pages((size + extra + 4095) / 4096 + 1, 0);
+    val a: u64 = fw.alloc_pages((size + extra + 4095) / 4096 + 1, 0);
     if (a == 0) {
         f.close(f);
         ret 0;
@@ -129,8 +149,10 @@ pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
     @addr = a;
     @len = size;
     ret 1;
+    } $or { ret iso.load(path, addr, len, extra); }
 }
 
+$if ($mach.build.sys == $mach.sys.uefi) {
 # The request lives on the EFI volume, independently of the selected root.
 # EFI_FILE_PROTOCOL.Delete closes the file; a warning is not successful removal.
 pub fun take_boot_request() u64 {
@@ -153,3 +175,5 @@ pub fun take_boot_request() u64 {
     if (read != efi.SUCCESS || removed != efi.SUCCESS || n >= 64) { ret 0; }
     ret request.decode(?bytes[0], n);
 }
+}
+$or { pub fun take_boot_request() u64 { ret bios_request.take(root); } }

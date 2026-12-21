@@ -7,7 +7,6 @@
   <a href="https://github.com/Wmakes/MachOS/releases/latest"><img src="https://img.shields.io/github/v/release/Wmakes/MachOS?label=version&color=blue" alt="Latest MachOS version"></a>
   <img src="https://img.shields.io/badge/arch-x86__64-informational" alt="x86_64">
   <a href="https://machlang.org/"><img src="https://img.shields.io/badge/written%20in-mach-8957e5" alt="Written in Mach"></a>
-  <img src="https://img.shields.io/badge/boot-UEFI-orange" alt="UEFI">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3--only-green" alt="GPLv3-only"></a>
   <img src="https://img.shields.io/badge/status-hobby%20OS-yellow" alt="Hobby OS">
 </p>
@@ -17,7 +16,7 @@ A small Unix-like operating system for x86_64, written in [mach](https://machlan
 ## What it has
 
 - **Kernel**: every CPU core (SMP), preemptive multitasking, processes and threads (futexes), signals, pipes, `mmap`, readiness queues, `/proc`, `/dev/events`
-- **Boot**: `machboot`, its own UEFI boot loader (also written in mach), dual boot with Windows, a live ISO that runs from memory and can install itself
+- **Boot**: `machboot`, its own BIOS and UEFI boot loader (written in mach with a small BIOS assembly bootstrap), UEFI dual boot with Windows, a live ISO that runs from memory and can install itself
 - **Storage**: AHCI and NVMe disks, GPT, ext2 (the root), FAT32 and exFAT (USB sticks, the EFI partition), `fsck`
 - **Devices**: xHCI USB with hubs and hotplug, PS/2 and USB keyboards, framebuffer and serial consoles, RTC with time zones
 - **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `edit`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
@@ -27,7 +26,7 @@ You don't need to build MachOS from source to try it out! Prebuilt ISO images ar
 
 Download the latest `machos-*.*.*.iso` from the [Releases page](../../releases/latest).
 
-MachOS supports UEFI booting and can run in a virtual machine or directly on compatible x86_64 hardware.
+MachOS supports Legacy BIOS and UEFI booting and can run in a virtual machine or directly on compatible x86_64 hardware.
 
 ### QEMU (Recommended)
 
@@ -59,7 +58,7 @@ You can explore the system directly from the live environment without installing
 MachOS can also boot directly on a physical x86_64 computer using a USB drive.
 
 **Requirements:**
-- A 64-bit x86_64 computer with UEFI firmware
+- A 64-bit x86_64 computer with BIOS or UEFI firmware and a CPU with RDRAND or RDSEED (or a UEFI entropy source)
 - A USB drive
 - The downloaded `machos-*.*.*.iso`
 - Secure Boot disabled
@@ -96,7 +95,7 @@ On Windows, you can use a graphical utility to create a bootable USB drive.
 3. Select the downloaded `machos-*.*.*.iso`.
 4. Select your USB drive as the target.
 5. Write the image to the drive. If Rufus offers a choice between ISO and DD modes, use DD mode.
-6. Reboot and select the USB drive from your UEFI boot menu.
+6. Reboot and select the USB drive from your firmware boot menu.
 
 **Warning:** Writing the image will erase the contents of the selected USB drive.
 
@@ -124,31 +123,31 @@ You need the [Mach compiler](https://github.com/briar-systems/mach) (version **8
 **Arch Linux / Manjaro / EndeavourOS**
 
 ```bash
-sudo pacman -S gptfdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python
+sudo pacman -S gptfdisk e2fsprogs mtools xorriso binutils qemu-system-x86 edk2-ovmf python
 ```
 
 **Debian / Ubuntu / Linux Mint**
 
 ```bash
-sudo apt install gdisk e2fsprogs mtools xorriso qemu-system-x86 ovmf python3
+sudo apt install gdisk e2fsprogs mtools xorriso binutils qemu-system-x86 ovmf python3
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install gdisk e2fsprogs mtools xorriso qemu-system-x86 edk2-ovmf python3
+sudo dnf install gdisk e2fsprogs mtools xorriso binutils qemu-system-x86 edk2-ovmf python3
 ```
 
 **openSUSE Tumbleweed / Leap**
 
 ```bash
-sudo zypper install gptfdisk e2fsprogs mtools xorriso qemu-x86 ovmf python3
+sudo zypper install gptfdisk e2fsprogs mtools xorriso binutils qemu-x86 ovmf python3
 ```
 
 **Alpine Linux**
 
 ```bash
-sudo apk add gptfdisk e2fsprogs mtools xorriso qemu-system-x86_64 ovmf python3 bash
+sudo apk add gptfdisk e2fsprogs mtools xorriso binutils qemu-system-x86_64 ovmf python3 bash
 ```
 
 Package names and availability may vary depending on your distribution and version. Some systems may require additional repositories or packages.
@@ -189,7 +188,7 @@ tools/boot.sh IMAGE|/dev/sdX    # boot an existing install as it is
 | Directory | What is in it |
 |-----------|---------------|
 | `kernel/` | the kernel: architecture-specific code (`arch`), memory management (`mm`), processes and system calls (`kern`), filesystems (`fs`), devices (`dev`), networking (`net`), ACPI, boot code and tests |
-| `machboot/` | the UEFI boot loader |
+| `machboot/` | the native BIOS and UEFI boot loader |
 | `sdk/` | MachOS's system-call layer and runtime for programs that need direct access to OS functionality |
 | `userland/` | programs (`src/bin`), shared libraries (`src/lib`), and dedicated components such as the shell, editor and package manager; `mach.toml` is partly generated by `tools/programs.sh` |
 | `root/` | files copied onto the root filesystem, including `/etc`, `/boot`, `/bin` and `/usr` |

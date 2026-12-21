@@ -230,6 +230,7 @@ pub val FD_CLOEXEC: u64 = 1;
 
 pub val REBOOT_POWEROFF: u64 = 0;
 pub val REBOOT_RESTART:  u64 = 1;
+pub val REBOOT_UEFI:     u64 = 2; # restart for a UEFI setup request; reject BIOS
 
 # WAIT: pid > 0 that child, ANY_CHILD any of them. the status is POSIX's:
 # exit code << 8 for an exit, the signal number for a kill

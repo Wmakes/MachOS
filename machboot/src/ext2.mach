@@ -2,7 +2,7 @@
 # group descriptors, inodes with direct and single/double/triple indirect
 # blocks, and linear directories. read-only
 
-use efi:  machboot.efi;
+use fw: machboot.firmware;
 use disk: machboot.disk;
 
 pub rec Fs {
@@ -44,7 +44,7 @@ pub fun open(fs: *Fs, p: *disk.Part) u8 {
     if (bpg == 0 || fs.ipg == 0) { ret 0; }
     fs.groups = (fs.blocks - fs.first + bpg - 1) / bpg;
     if (blockbuf == 0) {
-        blockbuf = efi.alloc_pages(16, 0);
+        blockbuf = fw.alloc_pages(16, 0);
         if (blockbuf == 0) { ret 0; }
     }
     ret 1;

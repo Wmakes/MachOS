@@ -42,7 +42,8 @@ if [ "${MACHOS_PREBUILT_PROFILE:-}" != "$PROFILE" ]; then
     tools/build.sh "$PROFILE" >&2
 fi
 MACHBOOT=machboot/out/uefi/release/BOOTX64.EFI
-[ -f "$KERNEL" ] && [ -d "$BIN" ] && [ -f "$MACHBOOT" ] || {
+BIOS=machboot/out/bios/release/machboot-bios.img
+[ -f "$KERNEL" ] && [ -d "$BIN" ] && [ -f "$MACHBOOT" ] && [ -f "$BIOS" ] || {
     echo "mkimage.sh: missing prebuilt artifacts; run tools/build.sh $PROFILE" >&2
     exit 1
 }
@@ -57,6 +58,9 @@ python3 tools/wiki.py --stock packages/stock.toml --output "$ROOTFS/usr/share/wi
 cp "$BIN/"* "$ROOTFS/bin/"
 cp "$KERNEL" "$ROOTFS/boot/kernel.elf"
 cp "$MACHBOOT" "$ROOTFS/boot/BOOTX64.EFI"
+mkdir -p "$ROOTFS/usr/lib/machboot"
+cp "$BIOS" "$ROOTFS/usr/lib/machboot/bios.img"
+chmod 0644 "$ROOTFS/usr/lib/machboot/bios.img"
 # modes as MachOS should see them (tar and mke2fs -d keep them)
 mkdir -p "$ROOTFS/root" "$ROOTFS/home"
 chmod 0755 "$ROOTFS" "$ROOTFS/bin" "$ROOTFS/boot" "$ROOTFS/etc" "$ROOTFS/home"
@@ -101,8 +105,9 @@ if [ "$FRESH" = 1 ] || [ ! -f "$IMG" ] || ! sgdisk -p "$IMG" 2>/dev/null | grep 
    || ! sgdisk -i 2 "$IMG" 2>/dev/null | grep -q "First sector: $ROOT_START "; then
     rm -f "$IMG" "$ROOTIMG"
     dd if=/dev/zero of="$IMG" bs=1M count="$DISK_MB" 2>/dev/null
-    sgdisk -n "1:$ESP_START:+$((ESP_SECTORS / 2048))M" -t 1:ef00 -c 1:"EFI system" \
-           -n "2:$ROOT_START:+${ROOT_MB}M" -t "2:$ROOT_TYPE" -c 2:"MachOS root" "$IMG" >/dev/null
+    sgdisk -a 1 -n "1:$ESP_START:+$((ESP_SECTORS / 2048))M" -t 1:ef00 -c 1:"EFI system" \
+           -n "2:$ROOT_START:+${ROOT_MB}M" -t "2:$ROOT_TYPE" -c 2:"MachOS root" \
+           -n 3:34:2047 -t 3:ef02 -c 3:"MachBoot BIOS" "$IMG" >/dev/null
     mke2fs -q -t ext2 -b 4096 -I 128 -O ^dir_index,^resize_inode,^ext_attr -L machos \
            -d "$ROOTFS" "$ROOTIMG" "${ROOT_MB}M" >&2
     owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find . -mindepth 1 | sed 's|^\.||')"
@@ -149,12 +154,12 @@ else
     if ! debugfs -R "stat /bin/update" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
         echo "rm /bin/update" >> "$CMDS"
     fi
-    for d in /etc/ssl /etc/ssl/certs /usr /usr/share /usr/share/wiki; do
+    for d in /etc/ssl /etc/ssl/certs /usr /usr/lib /usr/lib/machboot /usr/share /usr/share/wiki; do
         if debugfs -R "stat $d" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
             echo "mkdir $d" >> "$CMDS"
         fi
     done
-    for d in bin boot etc/ssl/certs usr/share/wiki; do
+    for d in bin boot etc/ssl/certs usr/lib/machboot usr/share/wiki; do
         for f in "$ROOTFS/$d"/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
@@ -164,10 +169,19 @@ else
         done
     done
     debugfs -w -f "$CMDS" "$ROOTIMG" >/dev/null 2>&1
-    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm usr/share/wiki -mindepth 1 | sed 's|^|/|')"
+    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm usr/lib/machboot usr/share/wiki -mindepth 1 | sed 's|^|/|')"
     dd if="$ROOTIMG" of="$IMG" bs=512 seek="$ROOT_START" conv=notrunc 2>/dev/null
     rm -f "$ROOTIMG" "$CMDS"
 fi
+
+# Reserve the bootstrap region on old development disks too; the root and
+# EFI partition indices remain the same. Write only the MBR code, preserving
+# the protective partition table and disk signature.
+if ! sgdisk -i 3 "$IMG" 2>/dev/null | grep -q 'First sector: 34 '; then
+    sgdisk -a 1 -n 3:34:2047 -t 3:ef02 -c 3:"MachBoot BIOS" "$IMG" >/dev/null
+fi
+dd if="$BIOS" of="$IMG" bs=1 count=440 conv=notrunc status=none
+dd if="$BIOS" of="$IMG" bs=512 skip=1 seek=34 conv=notrunc status=none
 
 # the EFI partition is always rebuilt
 ESP="$OUT/esp.img"

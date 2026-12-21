@@ -1,0 +1,87 @@
+# Load the BIOS payload from an El Torito boot image. Linked flat at 0x7c00,
+# padded to 2048 bytes. xorriso writes the boot information table at offset 8.
+#[naked]
+#[noreturn]
+#[symbol("_start")]
+fun sector() {
+    #[noreturn]
+    asm x86-64 {
+    .code16
+        jmp 1f
+        .byte 0, 0, 0, 0, 0, 0
+        .quad 0, 0, 0, 0, 0, 0, 0   # boot information table, up to offset 64
+    1:
+        cli
+        jmp 0:2f
+    2:
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov sp, 0x7c00
+        sti
+        mov [0x6040], dl
+        # Ventoy and some BIOSes expose the ISO as 512-byte disk blocks.
+        mov word [0x6042], 2048
+        mov word [0x620], 30        # drive parameters buffer
+        mov si, 0x620
+        mov ah, 0x48
+        int 0x13
+        jc 3f
+        cmp word [0x638], 512
+        jne 3f
+        mov word [0x6042], 512
+    3:
+        mov eax, [0x7c0c]           # LBA of this image, 2048-byte units
+        inc eax
+        cmp word [0x6042], 512
+        jne 4f
+        shl eax, 2
+    4:
+        # disk address packet at 0x600: one block to 0x800:0000
+        mov word [0x600], 16
+        mov word [0x604], 0
+        mov word [0x606], 0x800
+        mov [0x608], eax
+        mov dword [0x60c], 0
+        mov byte [0x6044], 1
+        mov ax, [0x6042]
+        shr ax, 4
+        mov [0x6048], ax            # segment step per block
+        mov cx, 512                 # 256 KiB in 512-byte blocks
+        cmp word [0x6042], 512
+        je 5f
+        mov cx, 128                 # or in 2048-byte blocks
+    5:
+        push cx
+        mov byte [0x6046], 3        # retries
+    6:
+        mov word [0x602], 1
+        mov si, 0x600
+        mov dl, [0x6040]
+        mov ah, 0x42
+        int 0x13
+        jnc 7f
+        dec byte [0x6046]
+        jz 8f
+        xor ax, ax
+        mov dl, [0x6040]
+        int 0x13
+        jmp 6b
+    7:
+        mov ax, [0x6048]
+        add [0x606], ax
+        inc dword [0x608]
+        pop cx
+        loop 5b
+        mov dl, [0x6040]
+        jmp 0:0x8000
+    8:
+        mov ax, 0x0e45
+        int 0x10
+        cli
+        hlt
+        jmp 8b
+    .code64
+    }
+}

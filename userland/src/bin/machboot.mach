@@ -13,6 +13,7 @@
 #   machboot update                   put /boot/BOOTX64.EFI (the machboot
 #                                     programs here) on the EFI partition,
 #                                     which MachOS mounts on /boot/efi
+#   The BIOS Mach payload is updated by the machos-boot package on the root.
 #   machboot install PARTITION        format an EFI system partition with
 #                                     only machboot on it (it is erased)
 # entries count from 1. changing anything needs root

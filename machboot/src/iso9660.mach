@@ -1,0 +1,74 @@
+# Read the ISO9660 primary volume (including a raw-written hybrid ISO).
+use disk: machboot.disk;
+use fw: machboot.firmware;
+
+var dev: *disk.Disk = nil;
+var root: u64 = 0;
+var root_len: u64 = 0;
+var buffer: [2048]u8;
+
+pub fun open(d: *disk.Disk) u8 {
+    if (disk.read(d, 16 * 2048, 2048, (?buffer[0])::u64) == 0) { ret 0; }
+    if (buffer[0] != 1 || disk.same(?buffer[1], "CD001", 5) == 0) { ret 0; }
+    dev = d;
+    root = (@((?buffer[158])::*u32))::u64 * 2048;
+    root_len = (@((?buffer[166])::*u32))::u64;
+    ret 1;
+}
+
+fun upper(c: u8) u8 { if (c >= 97 && c <= 122) { ret c - 32; } ret c; }
+
+fun match(name: *u8, n: u64, p: *u8, len: u64) u8 {
+    var i: u64 = 0;
+    for (i < len && i < n) {
+        if (upper(p[i]) != name[i]) { ret 0; }
+        i = i + 1;
+    }
+    if (i != len) { ret 0; }
+    ret (i == n || name[i] == 59)::u8;
+}
+
+fun find(dir: u64, size: u64, name: *u8, len: u64, at: *u64, bytes: *u64, flags: *u8) u8 {
+    var off: u64 = 0;
+    for (off < size) {
+        if (disk.read(dev, dir + off, 2048, (?buffer[0])::u64) == 0) { ret 0; }
+        var i: u64 = 0;
+        for (i < 2048 && buffer[i] != 0) {
+            val n: u64 = buffer[i]::u64;
+            if (n < 34 || i + n > 2048) { ret 0; }
+            val nl: u64 = buffer[i + 32]::u64;
+            if (nl <= n - 33 && match(?buffer[i + 33], nl, name, len) != 0) {
+                @at = (@((?buffer[i + 2])::*u32))::u64 * 2048;
+                @bytes = (@((?buffer[i + 10])::*u32))::u64;
+                @flags = buffer[i + 25];
+                ret 1;
+            }
+            i = i + n;
+        }
+        off = off + 2048;
+    }
+    ret 0;
+}
+
+pub fun load(path: *u8, addr: *u64, len: *u64, extra: u64) u8 {
+    if (dev == nil) { ret 0; }
+    var dir: u64 = root;
+    var size: u64 = root_len;
+    var p: u64 = 1;
+    for (path[p] != 0) {
+        var end: u64 = p;
+        for (path[end] != 0 && path[end] != 47) { end = end + 1; }
+        var flags: u8 = 0;
+        if (find(dir, size, ?path[p], end - p, ?dir, ?size, ?flags) == 0) { ret 0; }
+        if (path[end] == 0) {
+            if ((flags & 2) != 0 || (flags & 128) != 0) { ret 0; }
+            val a: u64 = fw.alloc_pages((size + extra + 4095) / 4096 + 1, 0);
+            if (a == 0 || disk.read(dev, dir, size, a) == 0) { ret 0; }
+            @addr = a; @len = size;
+            ret 1;
+        }
+        if ((flags & 2) == 0) { ret 0; }
+        p = end + 1;
+    }
+    ret 0;
+}

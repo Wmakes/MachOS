@@ -1,4 +1,4 @@
-# machboot: the MachOS boot loader, built directly as a UEFI application.
+# machboot: the MachOS boot loader, for UEFI and legacy BIOS.
 [project]
 id = "machboot"
 version = "0.9.7"
@@ -33,3 +33,60 @@ need = []
 
 [dep.sdk]
 path = "../sdk"
+
+[target.bios]
+arch = "x86_64"
+isa = "x86-64"
+sys = "freestanding"
+abi = "sysv64"
+of = "elf"
+base = "0x10000"
+
+[artifact.machboot-bios]
+kind = "bin"
+entry = "main.mach"
+out = "{project.work}/machboot.elf"
+targets = ["bios"]
+link = []
+need = []
+
+# The real-mode pieces are flat binaries linked where the BIOS path runs them.
+[target.bios-bridge]
+arch = "x86_64"
+isa = "x86-64"
+sys = "freestanding"
+abi = "sysv64"
+of = "flat"
+base = "0x8000"
+
+[target.bios-sector]
+arch = "x86_64"
+isa = "x86-64"
+sys = "freestanding"
+abi = "sysv64"
+of = "flat"
+base = "0x7c00"
+
+[artifact.bios-entry]
+kind = "bin"
+entry = "boot16/entry.mach"
+out = "{project.work}/entry.bin"
+targets = ["bios-bridge"]
+link = []
+need = []
+
+[artifact.bios-mbr]
+kind = "bin"
+entry = "boot16/mbr.mach"
+out = "{project.work}/mbr.bin"
+targets = ["bios-sector"]
+link = []
+need = []
+
+[artifact.bios-cd]
+kind = "bin"
+entry = "boot16/cd.mach"
+out = "{project.work}/cd.bin"
+targets = ["bios-sector"]
+link = []
+need = []

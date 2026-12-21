@@ -4,7 +4,7 @@ These commands run on the development host, from the repository root. They are n
 
 ## Requirements
 
-Use Mach 7 and initialize the pinned dependency checkouts with `tools/deps.sh`. Image assembly and testing use Python 3, QEMU, matching OVMF code/variable images, `sgdisk`, `mke2fs`, `debugfs`, `mformat`, `mcopy`, and `xorriso`.
+Use the Mach version required by the project manifests and initialize the pinned dependency checkouts with `tools/deps.sh`. Image assembly and testing use Python 3, QEMU, matching OVMF code/variable images, `sgdisk`, `mke2fs`, `debugfs`, `mformat`, `mcopy`, `xorriso`, and binutils (`readelf`, `objcopy`).
 
 Some selected tests need additional tools: package tests use Minisign, HTTPS fixtures use Python's `cryptography` package, and screenshot checks use Pillow. The native C/C++ toolchain has its own instructions in [libc/PORTING.md](../libc/PORTING.md). The workflow lists the CI environment in [check.yml](../.github/workflows/check.yml).
 
@@ -35,12 +35,13 @@ tools/iso.sh out/machos-local.iso
 tools/boot.sh out/install-target.img
 ```
 
-The ISO script builds a release live image. `tools/boot.sh` boots an existing image without rebuilding its contents. See [installation](installation.md) for a disposable target-disk example.
+The ISO script builds one hybrid release live image with both SeaBIOS and OVMF boot paths. `tools/headless.py --firmware bios --boot IMAGE` runs SeaBIOS; `--media cdrom` or `--media usb` selects optical or USB media. `tools/boot.sh` boots an existing image without rebuilding its contents. See [installation](installation.md) for a disposable target-disk example.
 
 ## Tests
 
 ```sh
 python3 tools/test.py -p release machboot-config machboot-config-boots
+python3 tools/test.py -p release bios-smp bios-live-cd bios-live-usb bios-live-install bios-installed-boot bios-installed-rescue bios-installed-reboot bios-installed-verbose bios-installed-uefi
 python3 tools/test.py -p release
 ```
 

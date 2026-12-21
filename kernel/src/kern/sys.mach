@@ -2837,7 +2837,8 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.MOUNTS)  { ret sys_mounts(a, b); }
     if (n == abi.REBOOT) {
         if (is_root() == 0) { ret e(abi.E_PERM); }
-        if (a == abi.REBOOT_RESTART) { power.reboot(); }
+        if (a == abi.REBOOT_UEFI && power.legacy_bios != 0) { ret e(abi.E_NOTSUP); }
+        if (a == abi.REBOOT_RESTART || a == abi.REBOOT_UEFI) { power.reboot(); }
         or (a == abi.REBOOT_POWEROFF) { power.poweroff(); }
         ret e(abi.E_INVAL);
     }

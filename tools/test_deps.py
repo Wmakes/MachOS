@@ -3,6 +3,7 @@
 import configparser
 import os
 import runpy
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,12 +41,20 @@ class DependencyCheckout(unittest.TestCase):
         cls.env["GIT_CONFIG_COUNT"] = str(count)
         run(["git", "clone", "--quiet", "--no-local", str(ROOT), str(cls.checkout)],
             ROOT, cls.env)
-        # Validate tracked working changes too, before they are committed.
+        # Validate the working tree too, including new source files before
+        # they are added to the index.
         changes = subprocess.run(["git", "diff", "HEAD", "--binary"], cwd=ROOT,
                                  check=True, stdout=subprocess.PIPE).stdout
         if changes:
             subprocess.run(["git", "apply", "--index"], cwd=cls.checkout,
                            input=changes, check=True, env=cls.env)
+        untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=ROOT,
+                                   check=True, stdout=subprocess.PIPE).stdout
+        for name in os.fsdecode(untracked).split("\0"):
+            if name:
+                destination = cls.checkout / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / name, destination, follow_symlinks=False)
         for module in cls.modules:
             if (cls.checkout / module["path"] / ".git").exists():
                 raise AssertionError("the fresh clone already has initialized submodules")
@@ -88,6 +97,7 @@ class DependencyCheckout(unittest.TestCase):
         selections = (
             ("kernel", "kernel", ["kernel"]),
             ("machboot", "uefi", ["machboot"]),
+            ("machboot", "bios", ["machboot-bios"]),
             ("userland", "machos", ["wget", "ca-update"]),
             ("examples/hello", "machos", ["hello"]),
             ("examples/posixtest", "machos", ["posixtest"]),

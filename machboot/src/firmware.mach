@@ -1,0 +1,18 @@
+$if ($mach.build.sys == $mach.sys.uefi) {
+    fwd machboot.efi.alloc_pages;
+    fwd machboot.uefi_machine.framebuffer;
+    fwd machboot.uefi_machine.acpi;
+    fwd machboot.uefi_machine.entropy;
+    fwd machboot.uefi_machine.prepare_map;
+    fwd machboot.uefi_machine.top;
+    fwd machboot.uefi_machine.finish;
+}
+$or {
+    fwd machboot.bios.alloc_pages;
+    fwd machboot.bios.framebuffer;
+    fwd machboot.bios.acpi;
+    fwd machboot.bios.entropy;
+    fwd machboot.bios.prepare_map;
+    fwd machboot.bios.top;
+    fwd machboot.bios.finish;
+}

@@ -1,6 +1,6 @@
 # Installation
 
-MachOS boots through UEFI on x86-64 systems. Use UEFI firmware with Secure Boot disabled. You need a live ISO and a separate target disk for installation.
+MachOS boots through native Legacy BIOS or UEFI on x86-64 systems. Disable Secure Boot when using UEFI. The same ISO works as optical media and when written directly to a USB drive. BIOS boot requires extended INT 13h disk access and a CPU with RDSEED or RDRAND for the kernel’s existing entropy requirement. You need a live ISO and a separate target disk for installation.
 
 **`install DISK` replaces the selected disk's partition table and filesystems. It does not preserve existing partitions or create a dual-boot partition layout. Back up the disk and identify it before confirming.**
 
@@ -59,7 +59,7 @@ install /dev/sdb
 The installer:
 
 1. Asks you to type `yes` before erasing the target.
-2. Creates a GPT with a 64 MiB FAT32 EFI system partition and an ext2 root partition. The current root layout uses at most 32 GiB.
+2. Creates a GPT with a 64 MiB FAT32 EFI system partition (1), an ext2 root partition (2), and a reserved MachBoot BIOS bootstrap partition (3) before the EFI partition. The current root layout uses at most 32 GiB.
 3. Installs Machboot and copies the system files onto the new root filesystem.
 4. Requires a nonempty password for the installed root account.
 5. Offers to create an administrator account with its own password.
@@ -69,7 +69,7 @@ Wait for `MachOS is installed on ...` before rebooting. The live-session root pa
 
 ## First installed boot
 
-Restart and select the target disk in the UEFI boot menu. Remove or deselect the live media so it does not boot again. Log in using an installed account.
+Restart and select the target disk in the firmware boot menu. Remove or deselect the live media so it does not boot again. Log in using an installed account.
 
 For the QEMU target created above, shut down the development guest and boot the image on the host:
 

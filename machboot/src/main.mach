@@ -1,4 +1,4 @@
-# machboot: the MachOS boot loader (UEFI). it reads /boot/machboot.conf
+# machboot: the MachOS boot loader. it reads /boot/machboot.conf
 # from the MachOS root partition (or, on the live ISO, from the EFI
 # partition), shows a menu, and boots the chosen entry
 #   up/down choose   enter boot   e edit the command line
@@ -8,11 +8,18 @@
 # hold Space during startup to open the menu. `menu shown` always opens it.
 
 use request: sdk.bootrequest;
-use efi:   machboot.efi;
+$if ($mach.build.sys == $mach.sys.uefi) {
+    use console: machboot.efi;
+    use chain: machboot.chain;
+}
+$or {
+    use console: machboot.bios_console;
+    use bios: machboot.bios;
+    use image: sdk.biosboot;
+}
 use files: machboot.files;
 use conf:  machboot.conf;
 use boot:  machboot.boot;
-use chain: machboot.chain;
 
 val LOGO_LINES: u64 = 5;
 
@@ -32,60 +39,60 @@ var msg: *u8 = nil;
 fun pad_line(used: u64) {
     var u: u64 = used;
     for (u + 1 < cols) {
-        efi.putc(32);
+        console.putc(32);
         u = u + 1;
     }
 }
 
 fun draw(left: u64) {
-    efi.color(efi.LIGHTGRAY, efi.BLACK);
-    efi.clear();
-    efi.color(efi.LIGHTMAGENTA, efi.BLACK);
+    console.color(console.LIGHTGRAY, console.BLACK);
+    console.clear();
+    console.color(console.LIGHTMAGENTA, console.BLACK);
     var i: u64 = 0;
     for (i < LOGO_LINES) {
-        efi.at(2, 1 + i);
-        efi.puts(logo(i));
+        console.at(2, 1 + i);
+        console.puts(logo(i));
         i = i + 1;
     }
-    efi.color(efi.WHITE, efi.BLACK);
-    efi.at(2, 7);
-    efi.puts("machboot \0");
-    efi.puts($project.version);
+    console.color(console.WHITE, console.BLACK);
+    console.at(2, 7);
+    console.puts("machboot \0");
+    console.puts($project.version);
     i = 0;
     for (i < conf.count) {
         val e: *conf.Entry = ?conf.entries[i];
-        efi.at(2, 9 + i);
-        if (i == chosen) { efi.color(efi.WHITE, 5); } # white on magenta
-        or { efi.color(efi.LIGHTGRAY, efi.BLACK); }
-        efi.puts("  \0");
-        efi.putn(?e.name[0], e.name_len);
+        console.at(2, 9 + i);
+        if (i == chosen) { console.color(console.WHITE, 5); } # white on magenta
+        or { console.color(console.LIGHTGRAY, console.BLACK); }
+        console.puts("  \0");
+        console.putn(?e.name[0], e.name_len);
         var used: u64 = 2 + e.name_len;
         # the highlighted entry also says what it is for
         if (i == chosen && e.help_len > 0) {
-            efi.puts(" - \0");
-            efi.putn(?e.help[0], e.help_len);
+            console.puts(" - \0");
+            console.putn(?e.help[0], e.help_len);
             used = used + 3 + e.help_len;
         }
         for (used < 76) {
-            efi.putc(32);
+            console.putc(32);
             used = used + 1;
         }
         i = i + 1;
     }
-    efi.color(efi.DARKGRAY, efi.BLACK);
-    efi.at(2, 10 + conf.count);
-    efi.puts("up/down choose   enter boot   e edit command line   r restart   p power off\0");
+    console.color(console.DARKGRAY, console.BLACK);
+    console.at(2, 10 + conf.count);
+    console.puts("up/down choose   enter boot   e edit command line   r restart   p power off\0");
     if (msg != nil) {
-        efi.color(efi.LIGHTRED, efi.BLACK);
-        efi.at(2, 12 + conf.count);
-        efi.puts(msg);
+        console.color(console.LIGHTRED, console.BLACK);
+        console.at(2, 12 + conf.count);
+        console.puts(msg);
     }
-    efi.color(efi.LIGHTGRAY, efi.BLACK);
-    efi.at(2, 14 + conf.count);
+    console.color(console.LIGHTGRAY, console.BLACK);
+    console.at(2, 14 + conf.count);
     if (left != 0xFFFFFFFFFFFFFFFF) {
-        efi.puts("booting in \0");
-        efi.dec(left);
-        efi.puts(" s \0");
+        console.puts("booting in \0");
+        console.dec(left);
+        console.puts(" s \0");
     }
 }
 
@@ -93,18 +100,18 @@ fun draw(left: u64) {
 fun edit() {
     val e: *conf.Entry = ?conf.entries[chosen];
     for {
-        efi.color(efi.WHITE, efi.BLACK);
-        efi.at(2, 14 + conf.count);
-        efi.puts("command line: \0");
-        efi.putn(?e.cmdline[0], e.cmdline_len);
+        console.color(console.WHITE, console.BLACK);
+        console.at(2, 14 + conf.count);
+        console.puts("command line: \0");
+        console.putn(?e.cmdline[0], e.cmdline_len);
         pad_line(16 + e.cmdline_len);
-        efi.at(16 + e.cmdline_len, 14 + conf.count);
-        efi.cursor(1);
-        var k: efi.Key;
-        efi.wait_key(?k);
-        efi.cursor(0);
+        console.at(16 + e.cmdline_len, 14 + conf.count);
+        console.cursor(1);
+        var k: console.Key;
+        console.wait_key(?k);
+        console.cursor(0);
         if (k.ch == 13 || k.ch == 10) { ret; }
-        if (k.scan == efi.SCAN_ESC) { ret; }
+        if (k.scan == console.SCAN_ESC) { ret; }
         if (k.ch == 8 && e.cmdline_len > 0) { e.cmdline_len = e.cmdline_len - 1; }
         if (k.ch >= 32 && k.ch < 127 && e.cmdline_len < 250) {
             e.cmdline[e.cmdline_len] = k.ch::u8;
@@ -115,13 +122,14 @@ fun edit() {
 }
 
 fun run(e: *conf.Entry) {
-    efi.color(efi.LIGHTGRAY, efi.BLACK);
-    efi.clear();
-    efi.puts("machboot: booting \0");
-    efi.putn(?e.name[0], e.name_len);
-    efi.puts("\n\0");
+    console.color(console.LIGHTGRAY, console.BLACK);
+    console.clear();
+    console.puts("machboot: booting \0");
+    console.putn(?e.name[0], e.name_len);
+    console.puts("\n\0");
     if (e.chain != 0) {
-        msg = chain.start(e);
+        $if ($mach.build.sys == $mach.sys.uefi) { msg = chain.start(e); }
+        $or { msg = "EFI loaders require UEFI firmware\0"; }
         ret;
     }
     boot.boot(e);
@@ -136,22 +144,22 @@ fun menu(paused: u8) {
     var ticks: u64 = 0;
     draw(left);
     for {
-        var k: efi.Key;
-        if (efi.poll_key(?k) != 0) {
+        var k: console.Key;
+        if (console.poll_key(?k) != 0) {
             if (counting != 0) {
                 counting = 0;
                 left = 0xFFFFFFFFFFFFFFFF;
             }
-            if (k.scan == efi.SCAN_UP && chosen > 0) { chosen = chosen - 1; }
-            or (k.scan == efi.SCAN_DOWN && chosen + 1 < conf.count) { chosen = chosen + 1; }
+            if (k.scan == console.SCAN_UP && chosen > 0) { chosen = chosen - 1; }
+            or (k.scan == console.SCAN_DOWN && chosen + 1 < conf.count) { chosen = chosen + 1; }
             or (k.ch == 13 || k.ch == 10) { run(?conf.entries[chosen]); }
             or (k.ch == 101) { edit(); }
-            or (k.ch == 114) { efi.st.runtime.reset_system(0, 0, 0, 0); }   # cold reset
-            or (k.ch == 112) { efi.st.runtime.reset_system(2, 0, 0, 0); }   # shutdown
+            or (k.ch == 114) { console.restart(); }   # cold reset
+            or (k.ch == 112) { console.poweroff(); }   # shutdown
             draw(left);
             cnt;
         }
-        efi.stall(10000);
+        console.stall(10000);
         if (counting != 0) {
             ticks = ticks + 1;
             if (ticks == 100) {
@@ -169,12 +177,17 @@ fun menu(paused: u8) {
     }
 }
 
-#[symbol("efi_main")]
-fun efi_main(image: u64, table: *efi.SystemTable) u64 {
-    efi.init(image, table);
-    efi.screen(?cols, ?rows);
-    efi.cursor(0);
+fun start() u64 {
+    console.screen(?cols, ?rows);
+    console.cursor(0);
     files.init();
+    $if ($mach.build.sys == $mach.sys.freestanding) {
+        if (files.on_root != 0 && @(0x6041::*u8) == 0) {
+            var payload: u64 = 0;
+            var size: u64 = 0;
+            if (files.load(image.PATH, ?payload, ?size, 0) != 0) { bios.reload(payload, size); }
+        }
+    }
     var text: u64 = 0;
     var len: u64 = 0;
     if (files.load("/boot/machboot.conf\0", ?text, ?len, 1) != 0) { conf.parse(text::*u8, len); }
@@ -182,10 +195,13 @@ fun efi_main(image: u64, table: *efi.SystemTable) u64 {
         conf.fallback();
         msg = "no /boot/machboot.conf: using the built-in entry\0";
     }
-    if (conf.dualboot != 0) { chain.detect(); }
+    $if ($mach.build.sys == $mach.sys.uefi) {
+        if (conf.dualboot != 0) { chain.detect(); }
+    }
+    $or { conf.remove_efi(); }
     chosen = conf.default;
     val next: u64 = files.take_boot_request();
-    if (next == request.UEFI) { msg = efi.firmware_setup(); }
+    if (next == request.UEFI) { msg = console.firmware_setup(); }
     if (next == request.RESCUE || next == request.VERBOSE) {
         var target: u64 = chosen;
         if (conf.entries[target].chain != 0) {
@@ -199,28 +215,43 @@ fun efi_main(image: u64, table: *efi.SystemTable) u64 {
             boot.request_mode = request.NORMAL;
         }
     }
-    if (msg != nil) { efi.puts(msg); efi.puts("\n\0"); }
+    if (msg != nil) { console.puts(msg); console.puts("\n\0"); }
 
     # Space is the only startup key that opens a hidden menu. Keep the
     # countdown paused whenever the user explicitly requests the menu.
-    var k: efi.Key;
+    var k: console.Key;
     var held: u8 = 0;
     var t: u64 = 0;
     for (t < 50 && held == 0) {
-        if (efi.poll_key(?k) != 0 && k.ch == 32) { held = 1; }
-        efi.stall(10000);
+        if (console.poll_key(?k) != 0 && k.ch == 32) { held = 1; }
+        console.stall(10000);
         t = t + 1;
     }
     if (conf.hidden != 0 && held == 0) {
         run(?conf.entries[chosen]);
         # A failed default boot still needs an explicit Space to open the menu.
-        efi.puts(msg);
-        efi.puts("\nHold Space to open the boot menu.\n\0");
+        console.puts(msg);
+        console.puts("\nHold Space to open the boot menu.\n\0");
         for (held == 0) {
-            efi.wait_key(?k);
+            console.wait_key(?k);
             if (k.ch == 32) { held = 1; }
         }
     }
     menu(held);
     ret 0;
+}
+
+$if ($mach.build.sys == $mach.sys.uefi) {
+#[symbol("efi_main")]
+fun efi_main(image: u64, table: *console.SystemTable) u64 {
+    console.init(image, table);
+    ret start();
+}
+}
+$or {
+#[symbol("_start")]
+fun bios_main() {
+    if (bios.init() == 0) { bios.puts("machboot: no E820 memory\r\n"); ret; }
+    start();
+}
 }

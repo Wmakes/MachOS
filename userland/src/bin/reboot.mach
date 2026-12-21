@@ -45,7 +45,11 @@ fun main(argc: u64, argv: **u8) u64 {
         io.fail("reboot\0", "sync\0", synced);
         ret 1;
     }
-    val result: u64 = sys.reboot(abi.REBOOT_RESTART);
+    var how: u64 = abi.REBOOT_RESTART;
+    if (mode == request.UEFI) { how = abi.REBOOT_UEFI; }
+    var result: u64 = sys.reboot(how);
+    # Older UEFI-only kernels do not implement REBOOT_UEFI.
+    if (how == abi.REBOOT_UEFI && abi.err_code(result) == abi.E_INVAL) { result = sys.reboot(abi.REBOOT_RESTART); }
     sys.remove(request.PATH, path_len);
     sys.sync();
     io.fail("reboot\0", nil, result);

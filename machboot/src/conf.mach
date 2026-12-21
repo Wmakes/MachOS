@@ -165,3 +165,21 @@ pub fun parse(text: *u8, n: u64) {
     if (count == 0) { fallback(); }
     if (default >= count) { default = 0; }
 }
+
+# EFI entries stay in the configuration but are unavailable on a BIOS boot.
+pub fun remove_efi() {
+    var kept: u64 = 0;
+    var selected: u64 = 0;
+    var i: u64 = 0;
+    for (i < count) {
+        if (entries[i].chain == 0) {
+            if (i == default) { selected = kept; }
+            entries[kept] = entries[i];
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    count = kept;
+    default = selected;
+    if (count == 0) { entries[0] = Entry{}; fallback(); }
+}

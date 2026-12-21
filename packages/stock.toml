@@ -42,3 +42,4 @@ boot = ["/boot/kernel.elf", "/boot/initrd.tar"]
 protected = true
 tools = ["machboot"]
 boot = ["/boot/BOOTX64.EFI"]
+trees = ["usr/lib/machboot"]

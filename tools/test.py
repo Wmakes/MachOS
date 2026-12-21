@@ -2101,6 +2101,80 @@ TESTS.extend([
 ])
 
 
+# The same release ISO and GPT installation must boot through SeaBIOS and
+# OVMF. Use an actual CD device and an emulated USB mass-storage device.
+BIOS_ISO = os.path.join(ROOT, "out/headless/bios-live.iso")
+BIOS_TARGET = os.path.join(ROOT, "out/headless/bios-installed.img")
+
+
+def bios_iso():
+    subprocess.run(["tools/iso.sh", BIOS_ISO], cwd=ROOT, check=True)
+
+
+TESTS.extend([
+    ("bios-smp", False, True,
+     ["--prep", with_smptest, "--boot", disk, "--firmware", "bios",
+      "--qemu=-smp", "--qemu=4", "wait:" + P,
+      "send:smptest; echo smp-status $?\\n", "wait:" + P],
+     ["loaded by machboot " + OS_VERSION + " BIOS disk", "smp: 4 cpu(s) running", "ok parallel CPUs: 4", "smp-status 0"]),
+    ("bios-live-cd", False, False,
+     ["--prep", bios_iso, "--boot", BIOS_ISO, "--firmware", "bios", "--media", "cdrom", "wait:" + P,
+      "send:mpm info machos-boot\\n", "wait:" + P],
+     ["live system: running from memory", "installed files verified"]),
+    ("bios-live-usb", False, False,
+     ["--boot", BIOS_ISO, "--firmware", "bios", "--media", "usb", "wait:" + P],
+     ["live system: running from memory"]),
+    ("uefi-live-cd", False, False,
+     ["--boot", BIOS_ISO, "--media", "cdrom", "wait:" + P],
+     ["live system: running from memory"]),
+    ("uefi-live-usb", False, False,
+     ["--boot", BIOS_ISO, "--media", "usb", "wait:" + P],
+     ["live system: running from memory"]),
+    ("bios-live-install", False, True,
+     ["--boot", BIOS_ISO, "--firmware", "bios", "--media", "cdrom", "--disk2", "blank:" + BIOS_TARGET,
+      "wait:" + P, "send:install /dev/sda\\n", "wait:Type yes to continue:", "send:yes\\n",
+      "wait:New password:", "send:machos\\n", "wait:Again:", "send:machos\\n",
+      "wait:Create an administrator account?", "send:no\\n", "wait:" + P],
+     ["live system: running from memory", "MachOS is installed"]),
+    ("bios-installed-boot", True, True,
+     ["--boot", BIOS_TARGET, "--firmware", "bios", "wait:" + P,
+      "send:mpm info machos-boot; reboot --uefi; echo firmware-status $?; test -e /boot/efi/EFI/BOOT/MACHNEXT; echo request-status $?\\n", "wait:" + P,
+      "send:echo persistent > /root/bios-test; reboot --rescue\\n", "shutdown:"],
+     ["loaded by machboot " + OS_VERSION + " BIOS disk", "root: ext2 on /dev/sda2", "installed files verified", "firmware-status 1", "request-status 1"]),
+    ("bios-installed-rescue", True, False,
+     ["--boot", BIOS_TARGET, "--firmware", "bios", "--nologin", "wait:" + P,
+      "send:mount | grep sda; echo disk-mount-status $?\\n", "wait:" + P],
+     ["rescue mode: running from memory", "root: initrd in memory", "disk-mount-status 1"]),
+    ("bios-installed-reboot", True, True,
+     ["--boot", BIOS_TARGET, "--firmware", "bios", "wait:" + P,
+      "send:cat /root/bios-test; test -e /boot/efi/EFI/BOOT/MACHNEXT; echo request-status $?; machboot cmdline 1 loglevel=0; reboot --verbose-boot\\n", "shutdown:"],
+     ["root: ext2 on /dev/sda2", "persistent", "request-status 1"]),
+    ("bios-installed-verbose", True, True,
+     ["--boot", BIOS_TARGET, "--firmware", "bios", "wait:" + P,
+      "send:dmesg | grep 'command line'; test -e /boot/efi/EFI/BOOT/MACHNEXT; echo request-status $?\\n", "wait:" + P],
+     ["mem: 0x", "command line: 'loglevel=0'", "request-status 1"]),
+    ("bios-installed-menu-reboot", True, True,
+     ["--boot", BIOS_TARGET, "--firmware", "bios", "--allow-reboot", "wait:" + P,
+      "send:machboot cmdline 1 bios-menu-test; machboot show; machboot timeout 1; reboot\\n",
+      "wait:command line: 'bios-menu-test'", "login:root:machos", "wait:" + P,
+      "send:machboot hide; cat /root/bios-test\\n", "wait:" + P],
+     ["command line: 'bios-menu-test'", "persistent"]),
+    ("bios-installed-uefi", True, True,
+     ["--boot", BIOS_TARGET, "wait:" + P,
+      "send:cat /root/bios-test; test -e /boot/efi/EFI/BOOT/MACHNEXT; echo request-status $?\\n", "wait:" + P],
+     ["persistent", "request-status 1"]),
+])
+
+
+# Exercise the official signed upgrade path on BIOS. The package transaction
+# replaces the root payload, leaving the stable on-disk bootstrap usable.
+for name, keep, fsck, steps, expect in list(TESTS):
+    if name == "mpm-system":
+        TESTS.append(("bios-mpm-system", keep, fsck, ["--firmware", "bios"] + steps, expect))
+    elif name == "mpm-system-boot":
+        TESTS.append(("bios-mpm-system-boot", keep, fsck, ["--firmware", "bios"] + steps, expect))
+
+
 # System-copy paths must retain licence notices, the MOTD and the installer.
 for index, (name, keep, fsck, steps, expect) in enumerate(TESTS):
     if name in ("live-iso", "installed-boot"):

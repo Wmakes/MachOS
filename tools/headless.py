@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--fsck", action="store_true")
     ap.add_argument("--disk2", help="attach this raw image as a second disk")
     ap.add_argument("--output", default="out/headless", help="directory for this VM's sockets, firmware variables and logs")
+    ap.add_argument("--firmware", choices=("uefi", "bios"), default="uefi")
+    ap.add_argument("--media", choices=("disk", "cdrom", "usb"), default="disk")
     ap.add_argument("--boot", help="boot this image as it is instead of building one")
     ap.add_argument("--rescue", action="store_true", help="request one boot from RAM with disks unmounted")
     ap.add_argument("--nvme", action="store_true", help="attach the boot disk as NVMe instead of SATA")
@@ -120,16 +122,26 @@ def main():
             os.remove(p)
     # fresh firmware variables every time: old boot entries must not decide
     vars_fd = os.path.join(out, "vars.fd")
-    subprocess.run(["cp", OVMF_VARS, vars_fd], check=True)
+    firmware = []
+    if a.firmware == "uefi":
+        subprocess.run(["cp", OVMF_VARS, vars_fd], check=True)
+        firmware = ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+                    "-drive", f"if=pflash,format=raw,file={vars_fd}"]
+    boot_media = disk_args(img, "boot", a.nvme)
+    if a.media == "cdrom":
+        boot_media = ["-cdrom", img, "-boot", "order=d"]
+    elif a.media == "usb":
+        boot_media = ["-device", "qemu-xhci,id=bootusb",
+                      "-drive", f"if=none,id=bootstick,format=raw,file={img}",
+                      "-device", "usb-storage,bus=bootusb.0,drive=bootstick,bootindex=0"]
 
     progress("starting QEMU")
     started[0] = time.time()
     qemu = subprocess.Popen([
         "qemu-system-x86_64", "-M", "q35", "-cpu", os.environ.get("QEMU_CPU", "max"), "-m", "256M",
         "-display", "none",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
-        "-drive", f"if=pflash,format=raw,file={vars_fd}",
-        *disk_args(img, "boot", a.nvme),
+        *firmware,
+        *boot_media,
         *(disk_args(a.disk2.removeprefix("nvme:"), "second", a.disk2.startswith("nvme:")) if a.disk2 else []),
         *(["-netdev", "user,id=net0", "-device",
            "virtio-net-pci,netdev=net0,id=nic0" +

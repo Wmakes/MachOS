@@ -479,3 +479,6 @@ pub fun firmware_setup() *u8 {
     st.runtime.reset_system(0, 0, 0, 0);
     ret "UEFI firmware did not restart\0";
 }
+
+pub fun restart() { st.runtime.reset_system(0, 0, 0, 0); }
+pub fun poweroff() { st.runtime.reset_system(2, 0, 0, 0); }
