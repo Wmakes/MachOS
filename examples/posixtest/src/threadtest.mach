@@ -196,7 +196,13 @@ fun cleanup(which: u64, count: u64) u8 {
         sys.close(fd);
         if (abi.is_err(sys.execve(path, io.len(path), "bad\0", 4)) == 0) { sys.exit(95); }
         val previous: u64 = counters[0].value;
-        sys.sleep(30);
+        # A resumed sibling must make progress, but a 16-CPU emulator need not
+        # schedule it within three ticks when the host is busy.
+        var polls: u64 = 0;
+        for (counters[0].value == previous && polls < 200) {
+            sys.sleep(10);
+            polls = polls + 1;
+        }
         if (counters[0].value == previous) { sys.exit(96); }
         sys.exit(0);
     }
@@ -208,7 +214,13 @@ fun cleanup(which: u64, count: u64) u8 {
         if (process_ticks(pid) != before) { sys.kill(pid, abi.SIGKILL); ret 0; }
         if (sys.kill(pid, abi.SIGCONT) != 0) { ret 0; }
     }
-    ret (abi.is_err(pid) == 0 && sys.waitpid(pid, ?status, 0) == pid && status == 0)::u8;
+    if (abi.is_err(pid) != 0) { io.out("cleanup fork failed\n\0"); ret 0; }
+    val waited: u64 = sys.waitpid(pid, ?status, 0);
+    if (waited != pid || status != 0) {
+        io.out("cleanup child status: \0"); io.dec(status); io.putc(10);
+        ret 0;
+    }
+    ret 1;
 }
 
 fun process_ticks(pid: u64) u64 {
