@@ -808,6 +808,40 @@ def dns_fixture():
     threading.Thread(target=serve, daemon=True).start()
 
 
+ISN_DUMP = os.path.join(ROOT, "out", "headless", "isn.pcap")
+
+
+def check_isn():
+    """the guest's SYNs to 10.0.2.2:1, read from the QEMU packet dump: each
+    connection needs its own random initial sequence number"""
+    import struct
+    try:
+        data = open(ISN_DUMP, "rb").read()
+    except OSError as error:
+        return f"no packet dump: {error}"
+    if len(data) < 24:
+        return "packet dump is empty"
+    order = "<" if data[:4] == b"\xd4\xc3\xb2\xa1" else ">"
+    isns, at = [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack(order + "I", data[at + 8:at + 12])[0]
+        frame = data[at + 16:at + 16 + length]
+        at += 16 + length
+        if len(frame) < 54 or frame[12:14] != b"\x08\x00" or frame[23] != 6:
+            continue
+        ihl = (frame[14] & 0x0F) * 4
+        tcp = frame[14 + ihl:]
+        if len(tcp) < 20 or frame[26:30] != bytes([10, 0, 2, 15]) or struct.unpack(">H", tcp[2:4])[0] != 1:
+            continue
+        if tcp[13] & 0x12 == 0x02:  # SYN without ACK
+            isns.append(struct.unpack(">I", tcp[4:8])[0])
+    if len(isns) < 4:
+        return f"expected 4 SYNs to port 1, saw {len(isns)}"
+    if len(set(isns)) != len(isns):
+        return "initial sequence numbers repeat: " + ", ".join(hex(n) for n in isns)
+    return ""
+
+
 def check_dns_retry():
     if DNS_COUNTS.get(("alias.test", 1), 0) < 2:
         return "wget did not retry the dropped DNS query"
@@ -1624,6 +1658,13 @@ TESTS = [
       "wait:" + P, "send:nc 10.0.2.2 1 < /dev/null; cat /proc/net/tcp\\n", "wait:" + P],
      ["HTTP/1.0 200 OK", "hello over tcp", "150000",
       "771c3995129ed087c7336651f32a510b009e3c9d2190f13bda69d91dd91a257e", "connection refused"]),
+
+    ("tcp-isn", False, False,
+     ["--prep", lambda: os.path.exists(ISN_DUMP) and os.remove(ISN_DUMP), "--post", check_isn,
+      "--nic", "virtio", "--qemu=-object", f"--qemu=filter-dump,id=isn,netdev=net0,file={ISN_DUMP}",
+      "wait:" + P, "send:nc 10.0.2.2 1 < /dev/null; nc 10.0.2.2 1 < /dev/null; nc 10.0.2.2 1 < /dev/null; nc 10.0.2.2 1 < /dev/null\\n",
+      "wait:" + P],
+     ["connection refused"]),
 
     ("https", False, True,
      ["--prep", https_server, "--post", check_dns_retry, "--boot", disk,

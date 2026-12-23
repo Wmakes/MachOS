@@ -16,7 +16,7 @@ use heap:   machos.mm.heap;
 use mem:    machos.kern.mem;
 use proc:   machos.kern.proc;
 use apic:   machos.arch.x86_64.apic;
-use cpu:    machos.arch.x86_64.cpu;
+use random: machos.kern.random;
 
 pub val CLOSED:      u64 = 0;
 pub val LISTEN:      u64 = 1;
@@ -331,11 +331,23 @@ fun acked(c: *Conn, ackno: u32, wnd: u64) {
 
 fun fin_acked(c: *Conn) u8 { ret (c.fin_sent != 0 && c.snd_una == c.snd_nxt)::u8; }
 
+# a fresh initial sequence number from the kernel DRBG. Returns 0 when the
+# generator fails: the caller refuses the connection, it does not fall back to
+# a predictable clock.
+fun new_iss(out: *u32) u8 {
+    var b: [4]u8;
+    if (random.fill(?b[0], 4) == 0) { ret 0; }
+    @out = (b[0]::u32) | ((b[1]::u32) << 8) | ((b[2]::u32) << 16) | ((b[3]::u32) << 24);
+    ret 1;
+}
+
 fun listen_input(l: *Conn, src: u32, dst: u32, sport: u16, seq: u32, flags: u8, mss: u64) {
     if ((flags & SYN) == 0 || (flags & (ACK | RST)) != 0) { ret; }
     if (l.qlen >= l.backlog) { ret; } # full: the peer tries again
     val c: *Conn = alloc();
     if (c == nil) { ret; }
+    var iss: u32 = 0;
+    if (new_iss(?iss) == 0) { free(c); ret; } # no entropy: the peer tries again
     c.owned = 0;
     c.parent = l;
     c.lip = dst;
@@ -344,7 +356,7 @@ fun listen_input(l: *Conn, src: u32, dst: u32, sport: u16, seq: u32, flags: u8, 
     c.rport = sport;
     c.rcv_nxt = seq + 1;
     c.mss = mss;
-    c.iss = (cpu.rdtsc() & 0xFFFFFFFF)::u32;
+    c.iss = iss;
     c.snd_una = c.iss;
     c.snd_nxt = c.iss;
     c.state = SYN_RCVD;
@@ -561,11 +573,13 @@ pub fun tick() {
 pub fun connect(lport: u16, rip: u32, rport: u16) *Conn {
     val c: *Conn = alloc();
     if (c == nil) { ret nil; }
+    var iss: u32 = 0;
+    if (new_iss(?iss) == 0) { free(c); ret nil; }
     c.lip = net.source_for(rip);
     c.lport = lport;
     c.rip = rip;
     c.rport = rport;
-    c.iss = (cpu.rdtsc() & 0xFFFFFFFF)::u32;
+    c.iss = iss;
     c.snd_una = c.iss;
     c.snd_nxt = c.iss + 1;
     c.state = SYN_SENT;
