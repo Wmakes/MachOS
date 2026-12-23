@@ -156,6 +156,7 @@ fun disk_io(h: *Handle, buf: u64, n: u64, write: u8) u64 {
     val b: *parts.Bdev = parts.get(h.node.dev);
     if (b == nil) { ret abi.err(abi.E_IO); }
     val d: *dsk.Disk = parts.disk_of(b);
+    if (write != 0 && d.optical != 0) { ret abi.err(abi.E_ROFS); }
     val size: u64 = b.count * dsk.SECTOR;
     if (h.offset >= size) { ret 0; }
     var want: u64 = n;

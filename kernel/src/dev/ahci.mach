@@ -10,6 +10,7 @@ use vmm:    machos.mm.vmm;
 use pmm:    machos.mm.pmm;
 use mem:    machos.kern.mem;
 use work: machos.kern.work;
+use atapi: machos.dev.atapi;
 
 pub val SECTOR: u64 = 512;
 pub val MAX_DISKS: u64 = 8;
@@ -21,7 +22,8 @@ rec Reg { v: u32; }
 pub rec Disk {
     port:    u64; # register base of its port
     page:    u64; # physical page: command list, FIS area, command table
-    sectors: u64;
+    sectors: u64; # 512-byte ATA sectors or 2048-byte optical blocks
+    optical: u8;
     model:   [40]u8;
 }
 
@@ -51,6 +53,8 @@ val CMD_FR:  u32 = 0x4000;
 val CMD_CR:  u32 = 0x8000;
 
 val ATA_IDENTIFY:  u8 = 0xEC;
+val ATA_IDENTIFY_PACKET: u8 = 0xA1;
+val ATA_PACKET: u8 = 0xA0;
 val ATA_READ_EXT:  u8 = 0x25;
 val ATA_WRITE_EXT: u8 = 0x35;
 val ATA_FLUSH_EXT: u8 = 0xEA;
@@ -80,7 +84,7 @@ fun start(port: u64) {
 
 # run one command on slot 0. `buf` is kernel memory of `bytes` bytes;
 # returns 0 on any error
-fun command(d: *Disk, cmd: u8, lba: u64, count: u64, buf: u64, bytes: u64, write: u8) u8 {
+fun command(d: *Disk, cmd: u8, lba: u64, count: u64, buf: u64, bytes: u64, write: u8, cdb: *u8) u8 {
     val port: u64 = d.port;
     if (wait(port + P_TFD, 0x88, 0) == 0) { ret 0; } # BSY, DRQ
 
@@ -121,9 +125,16 @@ fun command(d: *Disk, cmd: u8, lba: u64, count: u64, buf: u64, bytes: u64, write
     fis[12] = (count & 0xFF)::u8;
     fis[13] = ((count >> 8) & 0xFF)::u8;
 
+    if (cdb != nil) {
+        fis[3] = 1; # ATAPI DMA data phase
+        fis[5] = bytes::u8;
+        fis[6] = (bytes >> 8)::u8;
+        mem.copy(table + 64, cdb::u64, 16);
+    }
     val hdr: *u32 = vmm.phys_to_virt(d.page)::*u32;
     var flags: u32 = 5 | (prds::u32 << 16); # FIS is 5 dwords
     if (write != 0) { flags = flags | 0x40; }
+    if (cdb != nil) { flags = flags | 0x20; } # ATAPI command
     hdr[0] = flags;
     hdr[1] = 0;
     hdr[2] = (table_pa & 0xFFFFFFFF)::u32;
@@ -141,9 +152,20 @@ fun command(d: *Disk, cmd: u8, lba: u64, count: u64, buf: u64, bytes: u64, write
         if (spins > 100000000) { good = 0; brk; }
     }
     work.end(unlocked);
-    if (good == 0) { ret 0; }
-    if ((rd(port + P_IS) & 0x40000000) != 0 || (rd(port + P_TFD) & 1) != 0) { ret 0; }
+    if (good == 0 || (rd(port + P_IS) & 0x40000000) != 0 || (rd(port + P_TFD) & 1) != 0) {
+        # An ATAPI check condition (including no medium) may leave slot 0
+        # outstanding. Return the command engine to idle before REQUEST SENSE.
+        if (cdb != nil && (rd(port + P_CI) & 1) != 0) {
+            stop(port); wr(port + P_IS, 0xffffffff); wr(port + P_SERR, 0xffffffff); start(port);
+        }
+        ret 0;
+    }
+    if (cdb != nil && rd(vmm.phys_to_virt(d.page) + 4)::u64 != bytes) { ret 0; }
     ret 1;
+}
+
+fun packet(ctx: u64, cdb: *u8, buf: u64, bytes: u64) u8 {
+    ret command(ctx::*Disk, ATA_PACKET, 0, 0, buf, bytes, 0, cdb);
 }
 
 # an ATA string (byte-swapped words), trailing spaces dropped
@@ -169,11 +191,15 @@ fun identify(d: *Disk) u8 {
     val page: u64 = pmm.alloc();
     if (page == 0) { ret 0; }
     val buf: u64 = vmm.phys_to_virt(page);
-    var ok: u8 = command(d, ATA_IDENTIFY, 0, 0, buf, 512, 0);
+    var cmd: u8 = ATA_IDENTIFY;
+    if (d.optical != 0) { cmd = ATA_IDENTIFY_PACKET; }
+    var ok: u8 = command(d, cmd, 0, 0, buf, 512, 0, nil);
     if (ok != 0) {
         val w: *u16 = buf::*u16;
-        d.sectors = w[100]::u64 | (w[101]::u64 << 16) | (w[102]::u64 << 32) | (w[103]::u64 << 48);
-        if (d.sectors == 0) { d.sectors = w[60]::u64 | (w[61]::u64 << 16); }
+        if (d.optical == 0) {
+            d.sectors = w[100]::u64 | (w[101]::u64 << 16) | (w[102]::u64 << 32) | (w[103]::u64 << 48);
+            if (d.sectors == 0) { d.sectors = w[60]::u64 | (w[61]::u64 << 16); }
+        } or ( ((w[0] >> 8) & 31) != 5 ) { ok = 0; }
         # the model string is byte-swapped within each word
         var i: u64 = 0;
         for (i < 20) {
@@ -196,7 +222,8 @@ fun identify(d: *Disk) u8 {
         kprint.putc(10);
     }
     pmm.free(page);
-    ret ok;
+    if (ok != 0 && d.optical != 0) { d.sectors = atapi.capacity(packet, d::u64); }
+    ret (ok != 0 && (d.optical != 0 || d.sectors != 0))::u8;
 }
 
 fun add_port(port: u64) {
@@ -240,10 +267,9 @@ fun add_port(port: u64) {
     }
     val sig: u32 = rd(port + P_SIG);
     var what: *u8 = nil;
-    if (sig == 0xEB140101) { what = "ATAPI device (CD/DVD: not supported)\n\0"; }
-    or (sig == 0xC33C0101) { what = "enclosure bridge (not supported)\n\0"; }
+    if (sig == 0xC33C0101) { what = "enclosure bridge (not supported)\n\0"; }
     or (sig == 0x96690101) { what = "port multiplier (not supported)\n\0"; }
-    or (sig != 0x00000101) { what = "unknown device \0"; }
+    or (sig != 0x00000101 && sig != 0xEB140101) { what = "unknown device \0"; }
     if (what != nil) {
         kprint.puts(what);
         if (sig != 0xEB140101 && sig != 0xC33C0101 && sig != 0x96690101) {
@@ -255,12 +281,16 @@ fun add_port(port: u64) {
         pmm.free(page);
         ret;
     }
-    kprint.puts("SATA disk\n\0");
-
     val d: *Disk = ?disks[ndisks];
+    if (sig == 0xEB140101) {
+        d.optical = 1;
+        wr(port + P_CMD, rd(port + P_CMD) | (1 << 24)); # ATAPI port
+        kprint.puts("ATAPI optical drive\n\0");
+    } or { kprint.puts("SATA disk\n\0"); }
     d.port = port;
     d.page = page;
     if (identify(d) == 0) {
+        @d = Disk{};
         stop(port);
         pmm.free(page);
         ret;
@@ -309,24 +339,33 @@ fun transfer(d: *Disk, lba: u64, n: u64, buf: u64, write: u8) u8 {
         if (k > MAX_SECTORS) { k = MAX_SECTORS; }
         var cmd: u8 = ATA_READ_EXT;
         if (write != 0) { cmd = ATA_WRITE_EXT; }
-        if (command(d, cmd, lba + done, k, buf + done * SECTOR, k * SECTOR, write) == 0) { ret 0; }
+        if (command(d, cmd, lba + done, k, buf + done * SECTOR, k * SECTOR, write, nil) == 0) { ret 0; }
         done = done + k;
     }
     ret 1;
 }
 
 # read/write `n` sectors at `lba` to/from kernel memory; 0 on error
+pub fun refresh(d: *Disk) u64 {
+    if (d.optical != 0) { d.sectors = atapi.capacity(packet, d::u64); }
+    ret d.sectors;
+}
+
+pub fun prevent(d: *Disk, lock: u8) u8 { ret atapi.prevent(packet, d::u64, lock); }
+
 pub fun read(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
-    if (lba + n > d.sectors) { ret 0; }
+    if (lba > d.sectors || n > d.sectors - lba) { ret 0; }
+    if (d.optical != 0) { ret atapi.read(packet, d::u64, lba, n, buf); }
     ret transfer(d, lba, n, buf, 0);
 }
 
 pub fun write(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
-    if (lba + n > d.sectors) { ret 0; }
+    if (d.optical != 0 || lba > d.sectors || n > d.sectors - lba) { ret 0; }
     ret transfer(d, lba, n, buf, 1);
 }
 
 # ask the drive to put its write cache on the platter
 pub fun flush(d: *Disk) u8 {
-    ret command(d, ATA_FLUSH_EXT, 0, 0, 0, 0, 0);
+    if (d.optical != 0) { ret 1; }
+    ret command(d, ATA_FLUSH_EXT, 0, 0, 0, 0, 0, nil);
 }

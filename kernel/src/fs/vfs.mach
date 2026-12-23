@@ -14,6 +14,7 @@ use path: machos.fs.path;
 use ext2: machos.fs.ext2;
 use fat:  machos.fs.fat;
 use exfat: machos.fs.exfat;
+use iso: machos.fs.iso9660;
 use clock: machos.kern.clock;
 use work: machos.kern.work;
 
@@ -21,6 +22,7 @@ pub val FS_RAM:  u64 = 0;
 pub val FS_EXT2: u64 = 1;
 pub val FS_FAT:  u64 = 2;   # FAT16/32 (fs/fat.mach)
 pub val FS_EXFAT: u64 = 3;  # exFAT (fs/exfat.mach)
+pub val FS_ISO: u64 = 5;   # ISO9660, read-only
 pub val FS_PROC: u64 = 4;   # /proc: made up when read (kern/procfs.mach)
 
 pub val DEV_CONSOLE: u64 = 1;
@@ -67,6 +69,7 @@ pub rec Node {
     name_len: u64;
     name:     [256]u8;
     fatfs:    *fat.Fs;    # FS_FAT: the filesystem (ino = the first cluster)
+    isofs:    *iso.Fs; # FS_ISO: extent block in ino
     exfs:     *exfat.Fs;  # FS_EXFAT: the filesystem (ino = the first cluster)
     fidx:     u64;        # FAT/exFAT: its entry's index in the parent directory
     fcount:   u64;        # FAT: long-name entries before it; exFAT: entries in its set
@@ -178,6 +181,7 @@ pub fun was_denied() u8 { ret denied; }
 # whether uid/gid may `want` (R_OK|W_OK|X_OK) on nd. root may read and
 # write anything, and execute anything with an x bit (or a directory)
 pub fun allowed_as(nd: *Node, want: u64, uid: u64, gid: u64) u8 {
+    if (nd.fs == FS_ISO && (want & abi.W_OK) != 0) { ret 0; }
     if (uid == 0) {
         if ((want & abi.X_OK) == 0 || nd.kind == abi.KIND_DIR || (nd.mode & 0x49) != 0) { ret 1; }
         ret 0;
@@ -192,6 +196,7 @@ pub fun allowed_as(nd: *Node, want: u64, uid: u64, gid: u64) u8 {
 pub fun allowed(nd: *Node, want: u64) u8 { ret allowed_as(nd, want, cred_uid, cred_gid); }
 
 pub fun set_attr(nd: *Node, mode: u64, uid: u64, gid: u64) {
+    if (nd.fs == FS_ISO) { ret; }
     nd.mode = mode & 0xFFF;
     nd.uid = uid;
     nd.gid = gid;
@@ -320,6 +325,18 @@ fun exfat_root(fs: *exfat.Fs) *Node {
     ret nd;
 }
 
+fun iso_root(fs: *iso.Fs) *Node {
+    val nd: *Node = new_node(abi.KIND_DIR, FS_ISO, "\0", 0);
+    if (nd == nil) { ret nil; }
+    nd.isofs = fs;
+    nd.ino = fs.root;
+    nd.size = fs.root_size;
+    nd.mode = fs.root_mode;
+    nd.uid = fs.root_uid;
+    nd.gid = fs.root_gid;
+    ret nd;
+}
+
 # an exFAT directory node as exfat.Dir (where it is, and where its parent is)
 fun exdir(nd: *Node, d: *exfat.Dir) {
     d.first = nd.ino;
@@ -386,6 +403,29 @@ fun load(dir: *Node) {
             nd.fcount = f.count;
             nd.mtime = f.mtime;
             nd.mode = 0x1ED;
+            attach(dir, nd);
+        }
+        ret;
+    }
+    if (dir.fs == FS_ISO) {
+        dir.loaded = 1;
+        var pos: u64 = 0;
+        var f: iso.Found;
+        for (iso.dir_next(dir.isofs, dir.ino, dir.size, ?pos, ?f) != 0) {
+            val nd: *Node = new_node(f.kind, FS_ISO, ?f.name[0], f.nlen);
+            if (nd == nil) { brk; }
+            nd.isofs = dir.isofs;
+            nd.ino = f.extent;
+            nd.size = f.size;
+            nd.mode = f.mode;
+            nd.uid = f.uid;
+            nd.gid = f.gid;
+            nd.mtime = f.mtime;
+            if (f.kind == abi.KIND_LINK) {
+                nd.data = heap.alloc(f.link_len);
+                if (nd.data == 0) { heap.free(nd::u64); brk; }
+                mem.copy(nd.data, (?f.link[0])::u64, f.link_len);
+            }
             attach(dir, nd);
         }
         ret;
@@ -516,6 +556,7 @@ pub fun create_ram(dir: *Node, name: *u8, n: u64, kind: u64) *Node {
 # a new file or directory in `dir`, on whatever filesystem `dir` is on.
 # returns 0 and sets *out, or an error
 pub fun create(dir: *Node, name: *u8, n: u64, kind: u64, mode: u64, out: **Node) u64 {
+    if (dir.fs == FS_ISO) { ret e(abi.E_ROFS); }
     if (n > abi.NAME_MAX) { ret e(abi.E_NAMETOOLONG); }
     # FAT decoders retain their existing 59-byte filename contract.
     if ((dir.fs == FS_FAT || dir.fs == FS_EXFAT) && n > 59) { ret e(abi.E_NAMETOOLONG); }
@@ -598,6 +639,7 @@ fun destroy(nd: *Node) {
 
 # take a file or empty directory out of the tree (and off the disk)
 pub fun unlink(nd: *Node) u64 {
+    if (nd.fs == FS_ISO) { ret e(abi.E_ROFS); }
     if (nd.fs == FS_PROC) { ret e(abi.E_PERM); }
     if (nd == root || nd.mount_of != nil) { ret e(abi.E_BUSY); }
     if (nd.mounted != nil) { ret e(abi.E_BUSY); }
@@ -647,6 +689,7 @@ pub fun within(a: *Node, b: *Node) u8 {
 pub fun mount(at: *Node, fs: *ext2.Fs) u64 { ret mount_node(at, ext2_root(fs)); }
 pub fun mount_fat(at: *Node, fs: *fat.Fs) u64 { ret mount_node(at, fat_root(fs)); }
 pub fun mount_exfat(at: *Node, fs: *exfat.Fs) u64 { ret mount_node(at, exfat_root(fs)); }
+pub fun mount_iso(at: *Node, fs: *iso.Fs) u64 { ret mount_node(at, iso_root(fs)); }
 
 fun mount_node(at: *Node, r: *Node) u64 {
     if (r == nil) { ret e(abi.E_NOMEM); }
@@ -705,6 +748,7 @@ fun drop_children(nd: *Node) {
 # Atomically replace a regular file in the mounted root or a RAM filesystem.
 # Other filesystems retain their existing refusal until they implement this.
 pub fun replace(nd: *Node, old: *Node) u64 {
+    if (nd.fs == FS_ISO || old.fs == FS_ISO) { ret e(abi.E_ROFS); }
     if (nd == old) { ret 0; }
     if ((nd.kind != abi.KIND_FILE && nd.kind != abi.KIND_LINK) || (old.kind != abi.KIND_FILE && old.kind != abi.KIND_LINK)) { ret e(abi.E_NOTSUP); }
     if (nd.fs != old.fs || nd.fsi != old.fsi) { ret e(abi.E_XDEV); }
@@ -741,6 +785,7 @@ pub fun replace(nd: *Node, old: *Node) u64 {
 
 # move `nd` into `dir` as `name` (which must not exist there yet)
 pub fun rename(nd: *Node, dir: *Node, name: *u8, n: u64) u64 {
+    if (nd.fs == FS_ISO || dir.fs == FS_ISO) { ret e(abi.E_ROFS); }
     if ((dir.fs == FS_FAT || dir.fs == FS_EXFAT) && n > 59) { ret e(abi.E_NAMETOOLONG); }
     if (n > abi.NAME_MAX) { ret e(abi.E_NAMETOOLONG); }
     if (nd.fs == FS_PROC || dir.fs == FS_PROC) { ret e(abi.E_PERM); }
@@ -803,6 +848,7 @@ pub fun read(nd: *Node, off: u64, buf: u64, n: u64) u64 {
     if (nd.fs == FS_EXT2) { ret ext2.read(nd.fsi, nd.ino, off, buf, n); }
     if (nd.fs == FS_FAT) { ret fat.read(nd.fatfs, nd.ino, nd.size, off, buf, n); }
     if (nd.fs == FS_EXFAT) { ret exfat.read(nd.exfs, nd.ino, nd.xnochain, nd.size, off, buf, n); }
+    if (nd.fs == FS_ISO && nd.kind != abi.KIND_LINK) { ret iso.read(nd.isofs, nd.ino, nd.size, off, buf, n); }
     if (off >= nd.size) { ret 0; }
     var k: u64 = nd.size - off;
     if (k > n) { k = n; }
@@ -834,6 +880,7 @@ fun reserve(nd: *Node, need: u64) u8 {
 
 # write at `off`, growing the file; returns bytes written or an error
 pub fun write(nd: *Node, off: u64, buf: u64, n: u64) u64 {
+    if (nd.fs == FS_ISO) { ret e(abi.E_ROFS); }
     if (off + n < off) { ret e(abi.E_INVAL); }
     if (nd.fs == FS_RAM && nd.paged != 0) { ret write_paged(nd, off, buf, n); }
     if (nd.fs == FS_PROC) {
@@ -869,6 +916,7 @@ pub fun write(nd: *Node, off: u64, buf: u64, n: u64) u64 {
 }
 
 pub fun truncate(nd: *Node) {
+    if (nd.fs == FS_ISO) { ret; }
     if (nd.fs == FS_RAM && nd.paged != 0) { resize(nd, 0); ret; }
     if (nd.fs == FS_PROC) { ret; }
     if (nd.fs == FS_EXT2) { ext2.truncate(nd.fsi, nd.ino); }

@@ -26,6 +26,16 @@ pub fun outw(port: u16, v: u16) {
     }
 }
 
+pub fun inw(port: u16) u16 {
+    var v: u16 = 0;
+    asm x86-64 {
+        mov dx, {port}
+        in ax, dx
+        mov {v}, ax
+    }
+    ret v;
+}
+
 pub fun outl(port: u16, v: u32) {
     asm x86-64 {
         mov dx, {port}

@@ -193,6 +193,7 @@ fun is_root() u8 { ret (cur().euid == 0)::u8; }
 # may the caller add or remove entries in `dir` (and, for removing `nd`
 # from a sticky directory, is it theirs)?
 fun may_change(dir: *vfs.Node, nd: *vfs.Node) u64 {
+    if (dir.fs == vfs.FS_ISO || (nd != nil && nd.fs == vfs.FS_ISO)) { ret e(abi.E_ROFS); }
     if (vfs.allowed(dir, abi.W_OK | abi.X_OK) == 0) { ret e(abi.E_ACCES); }
     if (nd != nil && (dir.mode & abi.S_ISVTX) != 0) {
         val me: u64 = cur().euid;
@@ -699,11 +700,24 @@ fun sys_open(pva: u64, plen: u64, flags: u64, mode: u64) u64 {
         val cr: u64 = vfs.create(dir, ?full[b], n - b, abi.KIND_FILE, mode & ~cur().umask & 0xFFF, ?nd);
         if (abi.is_err(cr) != 0) { ret cr; }
     } or {
+        if ((f & abi.O_WRITE) != 0) {
+            if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
+            if (nd.kind == abi.KIND_DEV) {
+                val b: *parts.Bdev = parts.get(nd.dev);
+                if (b != nil && parts.disk_of(b).optical != 0) { ret e(abi.E_ROFS); }
+            }
+        }
         var want: u64 = 0;
         if ((f & abi.O_METADATA_READ) != 0) { want = abi.R_OK; }
         if ((f & abi.O_READ) != 0) { want = want | abi.R_OK; }
         if ((f & abi.O_WRITE) != 0) { want = want | abi.W_OK; }
         if (vfs.allowed(nd, want) == 0) { ret e(abi.E_ACCES); }
+    }
+    if (nd.kind == abi.KIND_DEV && (f & abi.O_READ) != 0) {
+        val b: *parts.Bdev = parts.get(nd.dev);
+        if (b != nil && parts.disk_of(b).optical != 0 && mount.busy(b) == 0) {
+            if (parts.refresh_optical(b) == 0) { ret e(abi.E_IO); }
+        }
     }
     if (nd.kind == abi.KIND_DIR && (f & abi.O_WRITE) != 0) { ret e(abi.E_ISDIR); }
     if (nd.kind == abi.KIND_FILE && (f & abi.O_TRUNC) != 0 && (f & abi.O_WRITE) != 0) {
@@ -788,6 +802,7 @@ fun fill_stat(nd: *vfs.Node, st: *abi.Stat) {
         st.dev = nd.fsi::u64;
         st.ino = nd.ino;
     }
+    if (nd.fs == vfs.FS_ISO) { st.dev = nd.isofs::u64; }
     st.nlink = 1;
     if (nd.unlinked != 0) { st.nlink = 0; }
 }
@@ -833,6 +848,7 @@ fun sys_chmod(pva: u64, plen: u64, mode: u64, nofollow: u64) u64 {
     if (nd == nil) { fr = e(abi.E_NOENT); }
     if (nd != nil && nd.kind == abi.KIND_LINK) { ret e(abi.E_NOTSUP); }
     if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
     if (is_root() == 0 && cur().euid != nd.uid) { ret e(abi.E_PERM); }
     var permissions: u64 = mode & 0xFFF;
     if (is_root() == 0 && cur().egid != nd.gid) { permissions = permissions & ~abi.S_ISGID; }
@@ -847,6 +863,7 @@ fun sys_chown(pva: u64, plen: u64, uid: u64, gid: u64) u64 {
     var nd: *vfs.Node = nil;
     val fr: u64 = find_node(?full[0], n, ?nd);
     if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
     if (is_root() == 0) { ret e(abi.E_PERM); }
     var u: u64 = uid;
     var g: u64 = gid;
@@ -1910,6 +1927,7 @@ fun sys_fchmod(fd: u64, mode: u64) u64 {
     if (f == nil || f.kind != file.NODE) { ret e(abi.E_BADF); }
     val nd: *vfs.Node = f.node;
     if (nd.kind == abi.KIND_LINK) { ret e(abi.E_NOTSUP); }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
     if (is_root() == 0 && cur().euid != nd.uid) { ret e(abi.E_PERM); }
     var permissions: u64 = mode & 0xFFF;
     if (is_root() == 0 && cur().egid != nd.gid) { permissions = permissions & ~abi.S_ISGID; }

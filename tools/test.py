@@ -2119,8 +2119,8 @@ TESTS.extend([
      ["loaded by machboot " + OS_VERSION + " BIOS disk", "smp: 4 cpu(s) running", "ok parallel CPUs: 4", "smp-status 0"]),
     ("bios-live-cd", False, False,
      ["--prep", bios_iso, "--boot", BIOS_ISO, "--firmware", "bios", "--media", "cdrom", "wait:" + P,
-      "send:mpm info machos-boot\\n", "wait:" + P],
-     ["live system: running from memory", "installed files verified"]),
+      "send:mkdir /mnt; mount /dev/sr0 /mnt; mount; cat /mnt/boot/machboot.conf; umount /mnt; mpm info machos-boot\\n", "wait:" + P],
+     ["live system: running from memory", "type iso9660", "entry MachOS live", "installed files verified"]),
     ("bios-live-usb", False, False,
      ["--boot", BIOS_ISO, "--firmware", "bios", "--media", "usb", "wait:" + P],
      ["live system: running from memory"]),
@@ -2163,6 +2163,98 @@ TESTS.extend([
      ["--boot", BIOS_TARGET, "wait:" + P,
       "send:cat /root/bios-test; test -e /boot/efi/EFI/BOOT/MACHNEXT; echo request-status $?\\n", "wait:" + P],
      ["persistent", "request-status 1"]),
+])
+
+
+# Legacy storage: a PIIX IDE controller, optical packet drives on both
+# IDE and AHCI, and real ISO9660/Joliet/Rock Ridge directory structures.
+IDE_ISO = os.path.join(ROOT, "out/headless/ide-live.iso")
+IDE_TARGET = os.path.join(ROOT, "out/headless/ide-installed.img")
+IDE_LARGE = os.path.join(ROOT, "out/headless/ide-lba48.img")
+ISO_DIR = Path(ROOT) / "out/headless/optical"
+ISO_LONG = "Rock Ridge " + "x" * 170 + ".txt"
+ISO_DEEP = "deep/" + "/".join("d" + str(i) for i in range(10)) + "/file.txt"
+ISO_DATA = bytes(range(256)) * 100
+
+
+def optical_fixtures():
+    import shutil
+    tree = ISO_DIR / "tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    (tree / "subdir").mkdir(parents=True)
+    (tree / "README.TXT").write_text("primary ISO file\n")
+    (tree / "subdir/nested.txt").write_text("nested optical content\n")
+    (tree / "Łódź.txt").write_text("Joliet Unicode content\n")
+    (tree / ISO_LONG).write_text("Rock Ridge continuation content\n")
+    (tree / "large.bin").write_bytes(ISO_DATA)
+    (tree / ISO_DEEP).parent.mkdir(parents=True)
+    (tree / ISO_DEEP).write_text("relocated directory content\n")
+    (tree / "link").symlink_to("subdir/nested.txt")
+    subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-J", "-iso-level", "1",
+                    "-rr_reloc_dir", "RR_MOVED", "-o", str(ISO_DIR / "rock.iso"), str(tree)],
+                   cwd=ROOT, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The other two images deliberately omit Rock Ridge, so each namespace
+    # is tested independently. Their tree only needs the ordinary files.
+    (tree / "link").unlink()
+    (tree / ISO_LONG).unlink()
+    shutil.rmtree(tree / "deep")
+    for name, options in (("joliet", ["-J"]), ("plain", ["-iso-level", "1"])):
+        subprocess.run(["xorriso", "-as", "mkisofs", "--norock", *options,
+                        "-o", str(ISO_DIR / (name + ".iso")), str(tree)], cwd=ROOT,
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ide_large_disk():
+    # The backup GPT written by gpt is beyond the 28-bit LBA limit.
+    # This file is sparse, so it only consumes space for the actual writes.
+    with open(IDE_LARGE, "wb") as f:
+        f.truncate(140 << 30)
+
+
+def ide_check_gpt():
+    result = subprocess.run(["sgdisk", "-v", IDE_LARGE], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    return "" if result.returncode == 0 and "No problems found" in result.stdout else result.stdout
+
+
+TESTS.extend([
+    ("ide-lba48", False, True,
+     ["--prep", ide_large_disk, "--post", ide_check_gpt, "--firmware", "bios",
+      "--qemu=-M", "--qemu=pc", "--disk2", IDE_LARGE, "wait:" + P,
+      "send:gpt /dev/sdb; echo gpt-status $?; sync\\n", "wait:" + P],
+     ["ide: ATA disk", "root: ext2 on /dev/sda2", "gpt-status 0"]),
+    ("ide-live-install", False, True,
+     ["--prep", lambda: subprocess.run(["tools/iso.sh", IDE_ISO], cwd=ROOT, check=True),
+      "--boot", IDE_ISO, "--disk2", "blank:" + IDE_TARGET, "--firmware", "bios",
+      "--media", "cdrom", "--qemu=-M", "--qemu=pc", "wait:" + P,
+      "send:mkdir /mnt; mount /dev/sr0 /mnt; mount; cat /mnt/boot/machboot.conf; umount /mnt; install /dev/sda\\n",
+      "wait:Type yes to continue:", "send:yes\\n", "wait:New password:", "send:machos\\n",
+      "wait:Again:", "send:machos\\n", "wait:Create an administrator account?", "send:no\\n", "wait:" + P],
+     ["ide: ATA disk", "ide: ATAPI optical drive", "live system: running from memory", "type iso9660",
+      "entry MachOS live", "MachOS is installed"]),
+    ("ide-installed-reboot", True, True,
+     ["--boot", IDE_TARGET, "--firmware", "bios", "--qemu=-M", "--qemu=pc", "--allow-reboot",
+      "wait:" + P, "send:echo IDE-persistent > /root/ide-test; sync; reboot\\n",
+      "wait:root: ext2 on /dev/sda2", "login:root:machos", "wait:" + P,
+      "send:cat /root/ide-test; mpm info machos-boot\\n", "wait:" + P],
+     ["ide: ATA disk", "root: ext2 on /dev/sda2", "root: ext2 on /dev/sda2", "IDE-persistent", "installed files verified"]),
+    ("iso9660-ide", False, True,
+     ["--prep", optical_fixtures, "--firmware", "bios", "--qemu=-M", "--qemu=pc", "wait:" + P,
+      "send:mkdir /mnt; mount /dev/sr0 /mnt; echo empty-status $?\\n", "wait:empty-status 1",
+      "mon:change ide1-cd0 " + str(ISO_DIR / "plain.iso"), "sleep:0.5",
+      "send:mount /dev/sr0 /mnt; mount; cat /mnt/readme.txt; umount /mnt\\n", "wait:" + P],
+     ["ide: ATAPI optical drive", "empty-status 1", "type iso9660", "primary ISO file"]),
+    ("iso9660-ahci", False, True,
+     ["--prep", optical_fixtures, "wait:" + P,
+      "send:mkdir /mnt; mount /dev/sr0 /mnt; echo empty-status $?\\n", "wait:empty-status 1",
+      "mon:change ide2-cd0 " + str(ISO_DIR / "rock.iso"), "sleep:0.5",
+      "send:mount /dev/sr0 /mnt; mount; cat '/mnt/" + ISO_LONG + "'; cat /mnt/link; cat /mnt/" + ISO_DEEP + "\\n", "wait:" + P,
+      "send:sha256sum /mnt/large.bin; echo no > /mnt/README.TXT; echo write-status $?; chmod 777 /mnt/README.TXT; echo chmod-status $?; rm /mnt/README.TXT; echo rm-status $?; umount /mnt\\n", "wait:" + P,
+      "mon:change ide2-cd0 " + str(ISO_DIR / "joliet.iso"), "sleep:0.5",
+      "send:mount /dev/sr0 /mnt; cat '/mnt/\\u0141\\u00f3d\\u017a.txt'; umount /mnt\\n", "wait:" + P],
+     ["ahci: port 2:", "ATAPI optical drive", "empty-status 1", "type iso9660", "Rock Ridge continuation content",
+      "nested optical content", "relocated directory content", hashlib.sha256(ISO_DATA).hexdigest(),
+      "write-status 1", "chmod-status 1", "rm-status 1", "Joliet Unicode content"]),
 ])
 
 

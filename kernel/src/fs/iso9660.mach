@@ -1,0 +1,454 @@
+# Read-only ECMA-119 / ISO9660, including Joliet and Rock Ridge (SUSP/RRIP).
+# Use a primary volume's Rock Ridge names when available, otherwise Joliet,
+# otherwise its ordinary ISO9660 identifiers. All extents are 2048-byte blocks.
+
+use abi: sdk.abi;
+use blk: machos.fs.blk;
+use dsk: machos.dev.disk;
+use mem: machos.kern.mem;
+
+pub val BLOCK: u64 = 2048;
+val INVALID: u64 = 0xffffffffffffffff;
+
+pub rec Fs {
+    part: *blk.Part;
+    blocks: u64;
+    root: u64;
+    root_size: u64;
+    root_mode: u64;
+    root_uid: u64;
+    root_gid: u64;
+    joliet: u8;
+    rock: u8;
+    skip: u64;
+}
+
+pub rec Found {
+    name: [256]u8;
+    nlen: u64;
+    extent: u64;
+    size: u64;
+    kind: u64;
+    mode: u64;
+    uid: u64;
+    gid: u64;
+    mtime: u64;
+    link: [512]u8;
+    link_len: u64;
+}
+
+rec Rock {
+    rr: u8;
+    named: u8;
+    name_more: u8;
+    name: [256]u8;
+    nlen: u64;
+    mode: u64;
+    uid: u64;
+    gid: u64;
+    px: u8;
+    link: [512]u8;
+    link_len: u64;
+    link_part: u8;
+    link_more: u8;
+    linked: u8;
+    child: u64;
+    relocated: u8;
+    mtime: u64;
+    timed: u8;
+}
+
+# ISO numbers occur in both byte orders. Reject inconsistent copies.
+fun both16(p: *u8) u64 {
+    val a: u64 = p[0]::u64 | (p[1]::u64 << 8);
+    if (a != ((p[2]::u64 << 8) | p[3]::u64)) { ret INVALID; }
+    ret a;
+}
+
+fun both32(p: *u8) u64 {
+    val a: u64 = p[0]::u64 | (p[1]::u64 << 8) | (p[2]::u64 << 16) | (p[3]::u64 << 24);
+    val b: u64 = (p[4]::u64 << 24) | (p[5]::u64 << 16) | (p[6]::u64 << 8) | p[7]::u64;
+    if (a != b) { ret INVALID; }
+    ret a;
+}
+
+fun rd(fs: *Fs, off: u64, n: u64, dst: u64) u8 {
+    val total: u64 = fs.part.sectors * 512;
+    if (off > total || n > total - off) { ret 0; }
+    # The cache uses 4 KiB blocks. An optical disc can end halfway through
+    # one, so read that final partial block directly when necessary.
+    val cached: u64 = blk.blocks(fs.part) * blk.BS;
+    var done: u64 = 0;
+    if (off < cached) {
+        var k: u64 = n;
+        if (k > cached - off) { k = cached - off; }
+        if (blk.read_bytes(fs.part, off, k, dst) == 0) { ret 0; }
+        done = k;
+    }
+    var sector: [512]u8;
+    for (done < n) {
+        val at: u64 = off + done;
+        var k: u64 = 512 - at % 512;
+        if (k > n - done) { k = n - done; }
+        if (dsk.read(fs.part.disk, fs.part.start + at / 512, 1, (?sector[0])::u64) == 0) { ret 0; }
+        mem.copy(dst + done, (?sector[0])::u64 + at % 512, k);
+        done = done + k;
+    }
+    ret 1;
+}
+
+fun extent_ok(fs: *Fs, block: u64, size: u64) u8 {
+    ret (block < fs.blocks && size <= (fs.blocks - block) * BLOCK)::u8;
+}
+
+# Extent and length of a directory record, accounting for an extended
+# attribute record before its data. Interleaved files are unsupported.
+fun extent(fs: *Fs, rec_: *u8, at: *u64, size: *u64) u8 {
+    val first: u64 = both32(?rec_[2]);
+    val n: u64 = both32(?rec_[10]);
+    if (first == INVALID || n == INVALID || rec_[26] != 0 || rec_[27] != 0 || both16(?rec_[28]) != 1) { ret 0; }
+    val block: u64 = first + rec_[1]::u64;
+    if (extent_ok(fs, block, n) == 0) { ret 0; }
+    @at = block; @size = n;
+    ret 1;
+}
+
+fun leap(y: u64) u8 { ret (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))::u8; }
+
+fun days_in(y: u64, m: u64) u64 {
+    if (m == 2) { ret 28 + leap(y)::u64; }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { ret 30; }
+    ret 31;
+}
+
+fun epoch(y: u64, m: u64, d: u64, h: u64, min: u64, sec: u64, zone: i8) u64 {
+    if (y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > days_in(y, m) || h > 23 || min > 59 || sec > 60 || zone < -48 || zone > 52) { ret 0; }
+    var days: u64 = 0;
+    var year: u64 = 1970;
+    for (year < y) { days = days + 365 + leap(year)::u64; year = year + 1; }
+    var month: u64 = 1;
+    for (month < m) { days = days + days_in(y, month); month = month + 1; }
+    val t: i64 = ((days + d - 1) * 86400 + h * 3600 + min * 60 + sec)::i64 - zone::i64 * 900;
+    if (t < 0) { ret 0; }
+    ret t::u64;
+}
+
+fun short_date(p: *u8) u64 {
+    ret epoch(p[0]::u64 + 1900, p[1]::u64, p[2]::u64, p[3]::u64, p[4]::u64, p[5]::u64, p[6]::i8);
+}
+
+fun decimal(p: *u8, n: u64) u64 {
+    var value: u64 = 0;
+    var i: u64 = 0;
+    for (i < n) {
+        if (p[i] < 48 || p[i] > 57) { ret INVALID; }
+        value = value * 10 + (p[i] - 48)::u64;
+        i = i + 1;
+    }
+    ret value;
+}
+
+fun long_date(p: *u8) u64 {
+    ret epoch(decimal(p, 4), decimal(?p[4], 2), decimal(?p[6], 2), decimal(?p[8], 2), decimal(?p[10], 2), decimal(?p[12], 2), p[16]::i8);
+}
+
+fun component(p: *u8, n: u64) u8 {
+    if (n == 0) { ret 0; }
+    var i: u64 = 0;
+    for (i < n) { if (p[i] == 0 || p[i] == 47) { ret 0; } i = i + 1; }
+    ret 1;
+}
+
+# A Rock Ridge symlink component may itself continue in the next field.
+fun link_component(r: *Rock, flags: u8, p: *u8, n: u64) u8 {
+    var special: *u8 = nil;
+    if ((flags & 8) != 0) {
+        if (n != 0 || r.link_len != 0) { ret 0; }
+        r.link[0] = 47; r.link_len = 1;
+        r.link_part = 0;
+        ret 1;
+    }
+    if ((flags & 2) != 0) { special = "."; n = 1; }
+    or ((flags & 4) != 0) { special = ".."; n = 2; }
+    or ((flags & ~1::u8) != 0 || component(p, n) == 0) { ret 0; }
+    if (special != nil) { p = special; }
+    if (r.link_part == 0 && r.link_len > 0 && r.link[r.link_len - 1] != 47) {
+        if (r.link_len >= 511) { ret 0; }
+        r.link[r.link_len] = 47; r.link_len = r.link_len + 1;
+    }
+    if (n > 511 - r.link_len) { ret 0; }
+    mem.copy((?r.link[r.link_len])::u64, p::u64, n);
+    r.link_len = r.link_len + n;
+    r.link_part = flags & 1;
+    ret 1;
+}
+
+fun symlink(r: *Rock, p: *u8, n: u64) u8 {
+    if (n < 5) { ret 0; }
+    r.linked = 1;
+    r.link_more = p[4] & 1;
+    var i: u64 = 5;
+    for (i < n) {
+        if (n - i < 2) { ret 0; }
+        val len: u64 = p[i + 1]::u64;
+        if (len > n - i - 2 || link_component(r, p[i], ?p[i + 2], len) == 0) { ret 0; }
+        i = i + len + 2;
+    }
+    ret 1;
+}
+
+fun system_use(rec_: *u8) u64 {
+    val n: u64 = rec_[32]::u64;
+    ret 33 + n + (n % 2 == 0)::u64;
+}
+
+# Read System Use Sharing Protocol records, following bounded continuation
+# areas (CE). No unbounded recursion or untrusted lengths on the stack.
+fun susp(fs: *Fs, initial: *u8, length: u64, r: *Rock) u8 {
+    var p: *u8 = initial;
+    var len: u64 = length;
+    var continuation: [4096]u8;
+    var hops: u64 = 0;
+    for (hops < 8) {
+        var ce: u64 = 0;
+        var ce_len: u64 = 0;
+        var i: u64 = 0;
+        for (i + 4 <= len) {
+            val entry: *u8 = ?p[i];
+            val n: u64 = entry[2]::u64;
+            if (n == 0) { brk; } # zero padding at the end
+            if (n < 4 || n > len - i) { ret 0; }
+            if (entry[3] != 1) { i = i + n; cnt; }
+            if (entry[0] == 83 && entry[1] == 84) { brk; } # ST
+            if (entry[0] == 67 && entry[1] == 69 && n == 28) { # CE
+                val block: u64 = both32(?entry[4]);
+                val off: u64 = both32(?entry[12]);
+                ce_len = both32(?entry[20]);
+                if (block >= fs.blocks || off >= BLOCK || ce_len == 0 || ce_len > 4096 || off + ce_len > (fs.blocks - block) * BLOCK) { ret 0; }
+                ce = block * BLOCK + off;
+            } or (entry[0] == 69 && entry[1] == 82 && n >= 8) { # ER
+                val id_len: u64 = entry[4]::u64;
+                if (id_len <= n - 8 && ((id_len == 10 && mem.equal(?entry[8], "RRIP_1991A", 10) != 0) ||
+                    (id_len == 10 && mem.equal(?entry[8], "IEEE_P1282", 10) != 0) ||
+                    (id_len == 9 && mem.equal(?entry[8], "IEEE_1282", 9) != 0))) { r.rr = 1; }
+            } or (entry[0] == 78 && entry[1] == 77 && n >= 5) { # NM
+                if ((entry[4] & ~1::u8) == 0) {
+                    if (n - 5 > 255 - r.nlen || component(?entry[5], n - 5) == 0) { ret 0; }
+                    mem.copy((?r.name[r.nlen])::u64, (?entry[5])::u64, n - 5);
+                    r.nlen = r.nlen + n - 5;
+                    r.named = 1;
+                    r.name_more = entry[4] & 1;
+                }
+            } or (entry[0] == 80 && entry[1] == 88 && n >= 36) { # PX
+                val mode: u64 = both32(?entry[4]);
+                val uid: u64 = both32(?entry[20]);
+                val gid: u64 = both32(?entry[28]);
+                if (mode == INVALID || uid == INVALID || gid == INVALID) { ret 0; }
+                r.mode = mode; r.uid = uid; r.gid = gid; r.px = 1;
+            } or (entry[0] == 83 && entry[1] == 76) { # SL
+                if (symlink(r, entry, n) == 0) { ret 0; }
+            } or (entry[0] == 67 && entry[1] == 76 && n == 12) { # CL
+                r.child = both32(?entry[4]);
+                if (r.child >= fs.blocks) { ret 0; }
+            } or (entry[0] == 82 && entry[1] == 69 && n == 4) { # RE
+                r.relocated = 1;
+            } or (entry[0] == 84 && entry[1] == 70 && n >= 5) { # TF
+                val flags: u8 = entry[4];
+                if ((flags & 2) != 0) {
+                    var size: u64 = 7;
+                    if ((flags & 128) != 0) { size = 17; }
+                    var at: u64 = 5;
+                    if ((flags & 1) != 0) { at = at + size; }
+                    if (at + size > n) { ret 0; }
+                    if (size == 7) { r.mtime = short_date(?entry[at]); }
+                    or { r.mtime = long_date(?entry[at]); }
+                    r.timed = 1;
+                }
+            }
+            i = i + n;
+        }
+        if (ce_len == 0) { ret 1; }
+        if (rd(fs, ce, ce_len, (?continuation[0])::u64) == 0) { ret 0; }
+        p = ?continuation[0]; len = ce_len;
+        hops = hops + 1;
+    }
+    ret 0;
+}
+
+fun volume(fs: *Fs, p: *blk.Part, v: *u8) u8 {
+    @fs = Fs{part: p, root_mode: 0x16d}; # 0555
+    fs.blocks = both32(?v[80]);
+    if (fs.blocks == 0 || fs.blocks > p.sectors / 4 || both16(?v[128]) != BLOCK || v[156] < 34 || (v[181] & 2) == 0) { ret 0; }
+    ret extent(fs, ?v[156], ?fs.root, ?fs.root_size);
+}
+
+fun detect_rock(fs: *Fs) {
+    var dot: [256]u8;
+    if (rd(fs, fs.root * BLOCK, 1, (?dot[0])::u64) == 0 || dot[0] < 34) { ret; }
+    val n: u64 = dot[0]::u64;
+    if (rd(fs, fs.root * BLOCK, n, (?dot[0])::u64) == 0 || dot[32] != 1 || dot[33] != 0) { ret; }
+    var at: u64 = system_use(?dot[0]);
+    # CD-ROM XA can put fourteen bytes ahead of the SUSP signature.
+    if (at + 21 <= n && dot[at + 14] == 83 && dot[at + 15] == 80 && dot[at + 20] == 14) { at = at + 14; }
+    if (at + 7 > n || dot[at] != 83 || dot[at + 1] != 80 || dot[at + 2] != 7 || dot[at + 3] != 1 || dot[at + 4] != 0xbe || dot[at + 5] != 0xef) { ret; }
+    var r: Rock;
+    if (susp(fs, ?dot[at], n - at, ?r) != 0 && r.rr != 0) {
+        fs.rock = 1;
+        fs.skip = dot[at + 6]::u64;
+        if (r.px != 0) { fs.root_mode = r.mode & 0x16d; fs.root_uid = r.uid; fs.root_gid = r.gid; }
+    }
+}
+
+pub fun mount(fs: *Fs, p: *blk.Part) *u8 {
+    var primary: Fs;
+    var joliet: Fs;
+    var buffer: [2048]u8;
+    fs.part = p;
+    var block: u64 = 16;
+    for (block < 128) {
+        if (rd(fs, block * BLOCK, BLOCK, (?buffer[0])::u64) == 0) { brk; }
+        if (mem.equal(?buffer[1], "CD001", 5) == 0 || buffer[6] != 1) { brk; }
+        if (buffer[0] == 255) { brk; }
+        if (buffer[0] == 1 && primary.blocks == 0) {
+            var candidate: Fs;
+            if (volume(?candidate, p, ?buffer[0]) != 0) { primary = candidate; }
+        }
+        if (buffer[0] == 2 && buffer[88] == 37 && buffer[89] == 47 && (buffer[90] == 64 || buffer[90] == 67 || buffer[90] == 69)) {
+            var candidate: Fs;
+            if (volume(?candidate, p, ?buffer[0]) != 0) { candidate.joliet = 1; joliet = candidate; }
+        }
+        block = block + 1;
+    }
+    if (primary.blocks == 0 || primary.root_size == 0 || extent_ok(?primary, primary.root, primary.root_size) == 0) { ret "iso9660: no valid primary volume\0"; }
+    detect_rock(?primary);
+    @fs = primary;
+    if (primary.rock == 0 && joliet.joliet != 0) { @fs = joliet; }
+    ret nil;
+}
+
+fun utf8(c: u64, out: *u8, n: *u64) u8 {
+    if (c == 0 || c == 47 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) { ret 0; }
+    if (c < 0x80) {
+        if (@n >= 255) { ret 0; }
+        out[@n] = c::u8; @n = @n + 1;
+    } or (c < 0x800) {
+        if (@n > 253) { ret 0; }
+        out[@n] = (0xc0 | (c >> 6))::u8; out[@n + 1] = (0x80 | (c & 63))::u8; @n = @n + 2;
+    } or (c < 0x10000) {
+        if (@n > 252) { ret 0; }
+        out[@n] = (0xe0 | (c >> 12))::u8; out[@n + 1] = (0x80 | ((c >> 6) & 63))::u8;
+        out[@n + 2] = (0x80 | (c & 63))::u8; @n = @n + 3;
+    } or {
+        if (@n > 251) { ret 0; }
+        out[@n] = (0xf0 | (c >> 18))::u8; out[@n + 1] = (0x80 | ((c >> 12) & 63))::u8;
+        out[@n + 2] = (0x80 | ((c >> 6) & 63))::u8; out[@n + 3] = (0x80 | (c & 63))::u8; @n = @n + 4;
+    }
+    ret 1;
+}
+
+# Display identifiers without the ISO version suffix; lowercase the plain
+# ISO names, preserving the original case of Joliet and Rock Ridge names.
+fun filename(fs: *Fs, p: *u8, len: u64, out: *Found) u8 {
+    if (fs.joliet != 0) {
+        if (len % 2 != 0) { ret 0; }
+        var i: u64 = 0;
+        for (i < len) {
+            var c: u64 = (p[i]::u64 << 8) | p[i + 1]::u64;
+            i = i + 2;
+            if (c >= 0xd800 && c <= 0xdbff) {
+                if (i + 2 > len) { ret 0; }
+                val lo: u64 = (p[i]::u64 << 8) | p[i + 1]::u64;
+                if (lo < 0xdc00 || lo > 0xdfff) { ret 0; }
+                c = 0x10000 + (c - 0xd800) * 1024 + lo - 0xdc00;
+                i = i + 2;
+            }
+            if (utf8(c, ?out.name[0], ?out.nlen) == 0) { ret 0; }
+        }
+    } or {
+        if (len > 255 || component(p, len) == 0) { ret 0; }
+        var i: u64 = 0;
+        for (i < len) {
+            var c: u8 = p[i];
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            out.name[i] = c; i = i + 1;
+        }
+        out.nlen = len;
+    }
+    var end: u64 = out.nlen;
+    for (end > 0 && out.name[end - 1] >= 48 && out.name[end - 1] <= 57) { end = end - 1; }
+    if (end > 0 && end < out.nlen && out.name[end - 1] == 59) { out.nlen = end - 1; }
+    if (out.nlen > 0 && out.name[out.nlen - 1] == 46) { out.nlen = out.nlen - 1; }
+    ret (out.nlen != 0)::u8;
+}
+
+fun entry(fs: *Fs, rec_: *u8, len: u64, out: *Found) u8 {
+    @out = Found{};
+    val nl: u64 = rec_[32]::u64;
+    if (nl == 0 || nl > len - 33 || (nl == 1 && rec_[33] <= 1) || (rec_[25] & 4) != 0) { ret 0; }
+    if (extent(fs, rec_, ?out.extent, ?out.size) == 0) { ret 0; }
+    out.kind = abi.KIND_FILE;
+    out.mode = 0x124; # 0444
+    if ((rec_[25] & 2) != 0) { out.kind = abi.KIND_DIR; out.mode = 0x16d; }
+    out.mtime = short_date(?rec_[18]);
+    if (fs.rock != 0) {
+        val at: u64 = system_use(rec_) + fs.skip;
+        var r: Rock;
+        if (at < len && susp(fs, ?rec_[at], len - at, ?r) == 0) { ret 0; }
+        if (r.relocated != 0) { ret 0; }
+        if (r.named != 0) {
+            if (r.name_more != 0) { ret 0; }
+            out.nlen = r.nlen;
+            mem.copy((?out.name[0])::u64, (?r.name[0])::u64, r.nlen);
+        }
+        if (r.px != 0) {
+            val kind: u64 = r.mode & 0xf000;
+            if (kind != 0x8000 && kind != 0x4000 && kind != 0xa000) { ret 0; }
+            out.mode = r.mode & 0x16d; # read/execute only, no set-id bits
+            out.uid = r.uid; out.gid = r.gid;
+        }
+        if (r.timed != 0) { out.mtime = r.mtime; }
+        if (r.linked != 0) {
+            if (r.link_len == 0 || r.link_part != 0 || r.link_more != 0) { ret 0; }
+            out.kind = abi.KIND_LINK;
+            out.link_len = r.link_len; out.size = r.link_len;
+            mem.copy((?out.link[0])::u64, (?r.link[0])::u64, r.link_len);
+        }
+        if (r.child != 0) {
+            # A relocated directory's CL points to its actual dot record.
+            var dot: [34]u8;
+            if (rd(fs, r.child * BLOCK, 34, (?dot[0])::u64) == 0 || dot[0] < 34 || dot[32] != 1 || dot[33] != 0 || (dot[25] & 2) == 0 || extent(fs, ?dot[0], ?out.extent, ?out.size) == 0 || out.extent != r.child) { ret 0; }
+            out.kind = abi.KIND_DIR;
+        }
+    }
+    if (out.nlen == 0 && filename(fs, ?rec_[33], nl, out) == 0) { ret 0; }
+    if ((out.nlen == 1 && out.name[0] == 46) || (out.nlen == 2 && out.name[0] == 46 && out.name[1] == 46)) { ret 0; }
+    ret 1;
+}
+
+pub fun dir_next(fs: *Fs, first: u64, size: u64, pos: *u64, out: *Found) u8 {
+    if (extent_ok(fs, first, size) == 0) { ret 0; }
+    var multi: u8 = 0;
+    var rec_: [256]u8;
+    for (@pos < size) {
+        val at: u64 = first * BLOCK + @pos;
+        if (rd(fs, at, 1, (?rec_[0])::u64) == 0) { ret 0; }
+        val len: u64 = rec_[0]::u64;
+        if (len == 0) { @pos = (@pos / BLOCK + 1) * BLOCK; cnt; }
+        if (len < 34 || len > size - @pos || len > BLOCK - @pos % BLOCK) { ret 0; }
+        if (rd(fs, at, len, (?rec_[0])::u64) == 0) { ret 0; }
+        @pos = @pos + len;
+        # Do not expose a truncated last extent of a multi-extent file.
+        if ((rec_[25] & 128) != 0) { multi = 1; cnt; }
+        if (multi != 0) { multi = 0; cnt; }
+        if (entry(fs, ?rec_[0], len, out) != 0) { ret 1; }
+    }
+    ret 0;
+}
+
+pub fun read(fs: *Fs, first: u64, size: u64, off: u64, dst: u64, n: u64) u64 {
+    if (off >= size || n == 0) { ret 0; }
+    if (extent_ok(fs, first, size) == 0) { ret abi.err(abi.E_IO); }
+    if (n > size - off) { n = size - off; }
+    if (rd(fs, first * BLOCK + off, n, dst) == 0) { ret abi.err(abi.E_IO); }
+    ret n;
+}

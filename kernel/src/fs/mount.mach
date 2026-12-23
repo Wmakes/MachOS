@@ -1,5 +1,5 @@
 # what is mounted where. every mount is a filesystem (ext2, FAT16/32 or
-# exFAT, recognised by what is on the disk) on a block device (fs/parts)
+# exFAT or ISO9660, recognised by what is on the disk) on a block device (fs/parts)
 # with its own Part. a device with something mounted on it, or a whole
 # disk with a mounted partition, cannot be written raw
 
@@ -10,6 +10,7 @@ use blk:   machos.fs.blk;
 use ext2:  machos.fs.ext2;
 use fat:   machos.fs.fat;
 use exfat: machos.fs.exfat;
+use iso: machos.fs.iso9660;
 use vfs:   machos.fs.vfs;
 use parts: machos.fs.parts;
 
@@ -18,6 +19,7 @@ pub val MAX: u64 = 8;
 pub val EXT2: u64 = 1;
 pub val FAT: u64 = 2;
 pub val EXFAT: u64 = 3;
+pub val ISO9660: u64 = 4;
 
 pub rec Mount {
     used:  u8;
@@ -28,6 +30,8 @@ pub rec Mount {
     fs:    *ext2.Fs;
     fatfs: *fat.Fs;
     exfs:  *exfat.Fs;
+    isofs: *iso.Fs;
+    locked: u8; # optical medium locked against ejection
     root:  *vfs.Node; # the mounted root (nil for the boot root)
 }
 
@@ -42,11 +46,24 @@ fun free_slot() *Mount {
     ret nil;
 }
 
+fun try_iso(m: *Mount, p: *blk.Part) u8 {
+    val fs: *iso.Fs = heap.zalloc($size_of(iso.Fs)::u64)::*iso.Fs;
+    if (fs == nil) { ret 0; }
+    if (iso.mount(fs, p) != nil) { heap.free(fs::u64); ret 0; }
+    m.kind = ISO9660;
+    m.isofs = fs;
+    ret 1;
+}
+
 # open the filesystem on `b` into m (part and the fs for its kind); *why
 # says what is wrong when nothing fits
 fun open_fs(b: *parts.Bdev, m: *Mount, ext2_only: u8, why: **u8) u64 {
     @why = nil;
     val d: *dsk.Disk = parts.disk_of(b);
+    if (d.optical != 0 && parts.refresh_optical(b) == 0) {
+        @why = "no optical medium\0";
+        ret abi.err(abi.E_IO);
+    }
     blk.forget_disk(d); # the disk may have just been written raw
     val p: *blk.Part = heap.zalloc($size_of(blk.Part)::u64)::*blk.Part;
     if (p == nil) { ret abi.err(abi.E_NOMEM); }
@@ -57,6 +74,15 @@ fun open_fs(b: *parts.Bdev, m: *Mount, ext2_only: u8, why: **u8) u64 {
     m.fs = nil;
     m.fatfs = nil;
     m.exfs = nil;
+    m.isofs = nil;
+    # Optical media must never go through a writable filesystem driver.
+    if (d.optical != 0) {
+        if (ext2_only == 0 && try_iso(m, p) != 0) { ret 0; }
+        @why = "no ISO9660 filesystem on optical medium\0";
+        blk.forget_disk(d);
+        heap.free(p::u64);
+        ret abi.err(abi.E_INVAL);
+    }
     val f: *ext2.Fs = heap.zalloc($size_of(ext2.Fs)::u64)::*ext2.Fs;
     if (f == nil) {
         heap.free(p::u64);
@@ -91,8 +117,10 @@ fun open_fs(b: *parts.Bdev, m: *Mount, ext2_only: u8, why: **u8) u64 {
             }
             heap.free(xf::u64);
         }
-        @why = "no ext2, FAT or exFAT filesystem there\0";
+        if (try_iso(m, p) != 0) { @why = nil; ret 0; }
+        @why = "no ext2, FAT, exFAT or ISO9660 filesystem there\0";
     }
+    blk.forget_disk(d);
     heap.free(p::u64);
     ret abi.err(abi.E_INVAL);
 }
@@ -101,10 +129,12 @@ fun free_fs(m: *Mount) {
     if (m.fs != nil) { heap.free(m.fs::u64); }
     if (m.fatfs != nil) { heap.free(m.fatfs::u64); }
     if (m.exfs != nil) { heap.free(m.exfs::u64); }
+    if (m.isofs != nil) { heap.free(m.isofs::u64); }
     if (m.part != nil) { heap.free(m.part::u64); }
     m.fs = nil;
     m.fatfs = nil;
     m.exfs = nil;
+    m.isofs = nil;
     m.part = nil;
 }
 
@@ -118,6 +148,8 @@ fun record(b: *parts.Bdev, t: *Mount, root: *vfs.Node) {
     m.fs = t.fs;
     m.fatfs = t.fatfs;
     m.exfs = t.exfs;
+    m.isofs = t.isofs;
+    m.locked = t.locked;
     m.root = root;
 }
 
@@ -147,11 +179,14 @@ pub fun mount_at(b: *parts.Bdev, at: *vfs.Node) u64 {
     var vr: u64 = 0;
     if (t.kind == EXT2) { vr = vfs.mount(at, t.fs); }
     or (t.kind == FAT) { vr = vfs.mount_fat(at, t.fatfs); }
-    or { vr = vfs.mount_exfat(at, t.exfs); }
+    or (t.kind == EXFAT) { vr = vfs.mount_exfat(at, t.exfs); }
+    or { vr = vfs.mount_iso(at, t.isofs); }
     if (abi.is_err(vr) != 0) {
+        blk.forget_disk(t.part.disk);
         free_fs(?t);
         ret vr;
     }
+    if (t.kind == ISO9660 && t.part.disk.optical != 0) { t.locked = dsk.prevent_optical(t.part.disk, 1); }
     record(b, ?t, at.mounted);
     if (t.kind == EXT2) { ext2.set_clean(t.fs, 0); }
     ret 0;
@@ -163,6 +198,7 @@ fun release(m: *Mount) u64 {
     if (abi.is_err(u) != 0) { ret u; }
     if (m.kind == EXT2) { ext2.set_clean(m.fs, 1); }
     blk.forget_disk(m.part.disk); # writes everything back first
+    if (m.locked != 0) { dsk.prevent_optical(m.part.disk, 0); }
     free_fs(m);
     m.used = 0;
     m.root = nil;
@@ -232,15 +268,19 @@ pub fun space(m: *Mount, total: *u64, free: *u64) {
     } or (m.kind == FAT) {
         @total = m.fatfs.clusters * m.fatfs.csize;
         @free = fat.free_clusters(m.fatfs) * m.fatfs.csize;
-    } or {
+    } or (m.kind == EXFAT) {
         @total = m.exfs.clusters * m.exfs.csize;
         @free = exfat.free_space(m.exfs);
+    } or {
+        @total = m.isofs.blocks * iso.BLOCK;
+        @free = 0;
     }
 }
 
 pub fun kind_name(m: *Mount) *u8 {
     if (m.kind == FAT) { ret "vfat\0"; }
     if (m.kind == EXFAT) { ret "exfat\0"; }
+    if (m.kind == ISO9660) { ret "iso9660\0"; }
     ret "ext2\0";
 }
 

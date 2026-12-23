@@ -17,7 +17,7 @@ A small Unix-like operating system for x86_64, written in [mach](https://machlan
 
 - **Kernel**: every CPU core (SMP), preemptive multitasking, processes and threads (futexes), signals, pipes, `mmap`, readiness queues, `/proc`, `/dev/events`
 - **Boot**: `machboot`, its own BIOS and UEFI boot loader (written in mach with a small BIOS assembly bootstrap), UEFI dual boot with Windows, a live ISO that runs from memory and can install itself
-- **Storage**: AHCI and NVMe disks, GPT, ext2 (the root), FAT32 and exFAT (USB sticks, the EFI partition), `fsck`
+- **Storage**: ATA/IDE, AHCI and NVMe disks, ATAPI CD/DVD drives, GPT, ext2 (the root), FAT16/32, exFAT and read-only ISO9660 with Joliet and Rock Ridge, `fsck`
 - **Devices**: xHCI USB with hubs and hotplug, PS/2 and USB keyboards, framebuffer and serial consoles, RTC with time zones
 - **Userland**: over eighty programs, most of them on [MachOS's standard library](https://github.com/Wmakes/machos-std): a shell with job control and line editing, `edit`, `less`, `tar`, `gzip`, `grep`, `sort`, `top`, and our own package manager called `mpm`. `ls /bin` lists the programs
 ## Try it

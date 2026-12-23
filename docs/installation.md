@@ -1,6 +1,6 @@
 # Installation
 
-MachOS boots through native Legacy BIOS or UEFI on x86-64 systems. Disable Secure Boot when using UEFI. The same ISO works as optical media and when written directly to a USB drive. BIOS boot requires extended INT 13h disk access and a CPU with RDSEED or RDRAND for the kernel’s existing entropy requirement. You need a live ISO and a separate target disk for installation.
+MachOS boots through native Legacy BIOS or UEFI on x86-64 systems. Disable Secure Boot when using UEFI. The same ISO works as optical media and when written directly to a USB drive. BIOS boot requires extended INT 13h disk access and a CPU with RDSEED or RDRAND for the kernel’s existing entropy requirement. You need a live ISO and a separate target disk for installation. The installed system can use ATA/IDE disks, AHCI SATA disks, NVMe disks and supported USB storage. IDE and SATA ATAPI optical drives can read data CDs and DVDs.
 
 **`install DISK` replaces the selected disk's partition table and filesystems. It does not preserve existing partitions or create a dual-boot partition layout. Back up the disk and identify it before confirming.**
 
