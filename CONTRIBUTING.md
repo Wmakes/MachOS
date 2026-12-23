@@ -10,11 +10,9 @@ Fork the repository and create a branch from `dev`. Clone your fork, then run
 `tools/deps.sh` to initialize the pinned dependencies under `deps/` and prepare
 the generated compatibility copies. No sibling checkouts are required.
 
-Use Mach 6.10.x. On Arch Linux, the host tools can be installed with:
-
-```sh
-sudo pacman -S gptfdisk e2fsprogs mtools xorriso binutils qemu-system-x86 edk2-ovmf python
-```
+Install the Mach compiler version pinned in [`.mach-version`](.mach-version),
+then the host tools for your distribution listed under
+[Prerequisites](README.md#prerequisites) in the README.
 
 Build and boot with:
 

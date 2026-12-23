@@ -1119,7 +1119,7 @@ def update_stick():
     (project / "mach.toml").write_text('''[project]
 id = "legacy"
 version = "0.9.2"
-mach = "^6.10"
+mach = "^8"
 src = "src"
 out = "out/{target.name}/{profile.name}"
 [profile.release]

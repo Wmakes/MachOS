@@ -27,7 +27,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 meson ninja-build cmake gdisk e2fsprogs dosfstools exfatprogs mtools xorriso binutils python3 python3-cryptography python3-pil minisign qemu-system-x86 ovmf
+      - name: Read pinned Mach version
+        id: pin
+        run: echo "version=$(tr -d ' \t\r\n' < .mach-version)" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-mach
+        with:
+          version: ${{ steps.pin.outputs.version }}
+      - name: Validate pinned Mach version
+        run: /usr/bin/python3 tools/test_mach_version.py
       - name: Run full release test suite
         run: /usr/bin/python3 tools/test.py -p release
       - name: Retain guest diagnostics

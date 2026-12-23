@@ -29,7 +29,7 @@ on:
         type: boolean
         default: true
       mach_version:
-        description: "Mach compiler version (empty = latest stable release)"
+        description: "Mach compiler version (empty = version in .mach-version)"
         required: false
         type: string
         default: ""
@@ -95,10 +95,14 @@ jobs:
           sudo apt-get install -y gdisk e2fsprogs mtools xorriso binutils python3
           command -v sgdisk mke2fs debugfs mcopy xorriso
 
+      - name: read pinned Mach version
+        id: pin
+        run: echo "version=$(tr -d ' \t\r\n' < .mach-version)" >> "$GITHUB_OUTPUT"
+
       - name: install mach
         uses: ./.github/actions/setup-mach
         with:
-          version: ${{ inputs.mach_version }}
+          version: ${{ inputs.mach_version || steps.pin.outputs.version }}
 
       - name: quick tests
         if: ${{ inputs.quick_tests }}
@@ -106,6 +110,7 @@ jobs:
           mach info
           python3 tools/test_deps.py
           python3 tools/test_cabundle.py
+          python3 tools/test_mach_version.py
           mach dep pull kernel
           mach test kernel -t host -p release -a ethernet-tests -a memory-tests -a console-tests -a drbg-tests
 
