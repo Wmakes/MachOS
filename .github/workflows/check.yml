@@ -34,7 +34,7 @@ jobs:
         with:
           version: ${{ steps.pin.outputs.version }}
       - name: Validate pinned Mach version
-        run: /usr/bin/python3 tools/test_mach_version.py
+        run: /usr/bin/python3 tools/mach_ver.py --check
       - name: Run full release test suite
         run: /usr/bin/python3 tools/test.py -p release
       - name: Retain guest diagnostics

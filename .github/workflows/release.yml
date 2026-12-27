@@ -110,7 +110,7 @@ jobs:
           mach info
           python3 tools/test_deps.py
           python3 tools/test_cabundle.py
-          python3 tools/test_mach_version.py
+          python3 tools/mach_ver.py --check
           mach dep pull kernel
           mach test kernel -t host -p release -a ethernet-tests -a memory-tests -a console-tests -a drbg-tests
 

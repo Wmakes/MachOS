@@ -4,7 +4,7 @@
 [project]
 id = "stdtest"
 version = "0.1.0"
-mach = "^8"
+mach = "^8.19.2"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
 
