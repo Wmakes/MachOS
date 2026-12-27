@@ -398,38 +398,14 @@ def with_stdtest():
 STD_SUITE = []
 
 
-def test_std_source():
-    """Use explicit unlocked secret storage in disposable unit-test processes.
-
-    MachOS has no page-locking syscall. These suites exercise allocation and
-    protocol behavior; they do not establish locked-memory guarantees.
-    Keep the policy in an isolated runtime copy, never the pinned submodule.
-    """
-    import shutil
-    source = Path(ROOT) / "deps/machos-std"
-    target = Path(ROOT) / "out/headless/test-std"
-    shutil.rmtree(target, ignore_errors=True)
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "dep", "out"))
-    runtime = target / "src/runtime/machos.mach"
-    text = runtime.read_text()
-    imported = "use std.runtime.native.view;"
-    initialized = "    os._envp = _rt_envp;"
-    if text.count(imported) != 1 or text.count(initialized) != 1:
-        raise RuntimeError("test runtime policy insertion points changed")
-    runtime.write_text(text.replace(imported, imported + "\nuse test_secrets: std.memory.secret;")
-                      .replace(initialized, initialized + "\n    test_secrets.accept_unlocked();"))
-    return target
-
-
 def std_test_project():
     import shutil
     original = Path(ROOT) / "examples/stdtest"
     project = Path(ROOT) / "out/headless/stdtest-project"
     project.mkdir(parents=True, exist_ok=True)
-    std_source = test_std_source()
     manifest = (original / "mach.toml").read_text()
     for name in ("std", "crypto", "encoding", "deflate", "toml", "json", "math"):
-        path = std_source if name == "std" else Path(ROOT) / "deps" / ("mach-" + name)
+        path = Path(ROOT) / "deps" / ("machos-std" if name == "std" else "mach-" + name)
         manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
                                    '[dep.' + name + ']\npath = "' + str(path) + '"\n\n',
                                    manifest, count=1)
@@ -487,7 +463,6 @@ def tls_test_project():
     project = os.path.join(ROOT, "out", "headless", "tlstest-project")
     os.makedirs(project, exist_ok=True)
     tls_source = os.path.join(project, "sources", "tls")
-    std_source = test_std_source()
     shutil.rmtree(tls_source, ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "deps", "mach-tls"), tls_source,
                     ignore=shutil.ignore_patterns(".git", "dep", "out"))
@@ -495,7 +470,7 @@ def tls_test_project():
         manifest = source.read()
     for name in ("std", "crypto", "pki", "tls", "http", "encoding"):
         repository = "machos-std" if name == "std" else "mach-" + name
-        path = tls_source if name == "tls" else str(std_source) if name == "std" else os.path.join(ROOT, "deps", repository)
+        path = tls_source if name == "tls" else os.path.join(ROOT, "deps", repository)
         manifest, changed = re.subn(r'\[dep\.' + name + r'\]\n(?:(?!\[)[^\n]*\n)*',
                                    '[dep.' + name + ']\npath = "' + path + '"\n\n',
                                    manifest, count=1)
@@ -1153,7 +1128,7 @@ def update_stick():
     (project / "mach.toml").write_text('''[project]
 id = "legacy"
 version = "0.9.2"
-mach = "^8.19.2"
+mach = "^8.24.10"
 src = "src"
 out = "out/{target.name}/{profile.name}"
 [profile.release]

@@ -19,8 +19,7 @@ use roots:  userland.lib.tls_roots;
 use secure: userland.lib.tls_socket;
 
 var response:          parser.Parser;
-var response_line:     [16384]u8;
-var response_storage:  [32768]u8;
+var response_storage:  [40960]u8;
 var response_fields:   [128]field.Field;
 var response_trailers: [32]field.Field;
 var body_bytes:        u64;
@@ -411,8 +410,8 @@ fun get(ip4: u32, quiet: u8, output: *u8) i64 {
     # Downloads stream to disk and retain no body in memory.
     limits.max_body_bytes  = max_body;
     limits.max_header_line = 16384;
-    if (!parser.init_response(?response, method.GET, ?response_line[0], 16384,
-        ?response_storage[0], 32768, ?response_fields[0], 128,
+    if (!parser.init_response(?response, method.GET,
+        ?response_storage[0], $size_of([40960]u8), ?response_fields[0], 128,
         ?response_trailers[0], 32, limits)) {
         disconnect(?s);
         ret 1;

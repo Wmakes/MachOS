@@ -7,7 +7,7 @@
 [project]
 id = "hello"
 version = "0.1.0"
-mach = "^8.19.2"
+mach = "^8.24.10"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
 
