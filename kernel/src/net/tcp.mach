@@ -490,6 +490,12 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
     }
 
     if (len > 0 && c.peer_fin == 0) {
+        if (c.owned == 0 && c.fin_want != 0) {
+            # The application closed the socket and cannot read these bytes.
+            send_segment(c, c.snd_nxt, RST, 0, 0);
+            fail(c, ERR_RESET);
+            ret;
+        }
         accept_data(c, data, len);
         send_ack(c);
     }

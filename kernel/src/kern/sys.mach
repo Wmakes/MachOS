@@ -780,6 +780,27 @@ fun sys_stat(pva: u64, plen: u64, out: u64, flags: u64) u64 {
     ret 0;
 }
 
+fun sys_readlink(pva: u64, plen: u64, buf: u64, capacity: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    val nd: *vfs.Node = vfs.lookup_mode(?full[0], n, 0);
+    if (nd == nil) {
+        if (vfs.was_looped() != 0) { ret e(abi.E_LOOP); }
+        if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+        ret e(abi.E_NOENT);
+    }
+    if (nd.kind != abi.KIND_LINK) { ret e(abi.E_INVAL); }
+    if (nd.size >= path.MAX) { ret e(abi.E_NAMETOOLONG); }
+    if (nd.size >= capacity) { ret e(abi.E_RANGE); }
+    if (ok(buf, nd.size + 1, 1) == 0) { ret e(abi.E_FAULT); }
+    val got: u64 = vfs.read(nd, 0, buf, nd.size);
+    if (abi.is_err(got) != 0) { ret got; }
+    if (got != nd.size) { ret e(abi.E_IO); }
+    @((buf + got)::*u8) = 0;
+    ret got;
+}
+
 fun fill_stat(nd: *vfs.Node, st: *abi.Stat) {
     st.sector = 0;
     st.rdev = 0;
@@ -1689,6 +1710,9 @@ fun sys_queue_create() u64 {
 fun sys_queue_ctl(qh: u64, op: u64, fd: u64, want: u64, context: u64) u64 {
     val q: *queue.Queue = queue_of(qh);
     if (q == nil) { ret e(abi.E_BADF); }
+    if (op == abi.QUEUE_WATCH_CHILD || op == abi.QUEUE_UNWATCH_CHILD) {
+        ret queue.watch_child(q, op, fd, cur().pid, context);
+    }
     val f: *file.Handle = handle(fd);
     if (f == nil && op != abi.QUEUE_DEL) { ret e(abi.E_BADF); }
     ret queue.control(q, op, fd, f, want, context);
@@ -2643,6 +2667,7 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.GETPPID) { ret cur().ppid; }
     if (n == abi.READDIR) { ret sys_readdir(a, b, c); }
     if (n == abi.STAT)    { ret sys_stat(a, b, c, d); }
+    if (n == abi.READLINK) { ret sys_readlink(a, b, c, d); }
     if (n == abi.MKDIR)   { ret sys_mkdir(a, b, c); }
     if (n == abi.CHMOD)   { ret sys_chmod(a, b, c, d); }
     if (n == abi.CHOWN)   { ret sys_chown(a, b, c, d); }
@@ -2845,6 +2870,7 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
         val s: *socket.Sock = sock_of(a);
         if (s == nil) { ret e(abi.E_BADF); }
         if (b == 1) { ret netio.peek(s); }
+        if (b == 2) { ret netio.unacknowledged(s); }
         ret netio.status(s);
     }
     if (n == abi.MOUNT)   { ret sys_mount(a, b, c, d); }

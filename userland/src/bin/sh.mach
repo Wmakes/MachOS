@@ -5,6 +5,7 @@ use settings: sdk.settings;
 #   $NAME and ${NAME} (variables), ~ (home), $(command) (its output)
 #   NAME=value  set a variable; NAME=value cmd  run cmd with it in its environment
 #   builtins: cd pwd exit exec jobs fg bg wait export unset set history time
+#   trap '' TERM ignores termination, trap - TERM restores the default
 #   job control: ^Z stops the foreground job; fg / bg [N] continue it
 #   a | b | c        pipelines
 #   < f  > f  >> f   redirections, also N< f  N> f  N>> f  N>&M  N>&-  (fds 0-9)
@@ -521,6 +522,15 @@ fun cwd(buf: *u8, cap: u64) u64 {
 
 # run a builtin if `name` is one; returns 0 if it is not
 fun builtin(name: *u8, argc: u64, args: **u8, out: u64) u8 {
+    if (io.streq(name, "trap\0") != 0) {
+        status = 2;
+        if (argc != 3 || io.streq(args[2], "TERM\0") == 0) { ret 1; }
+        var handler: u64 = abi.SIG_DFL;
+        if (args[1][0] == 0) { handler = abi.SIG_IGN; }
+        or (io.streq(args[1], "-\0") == 0) { ret 1; }
+        status = abi.is_err(sys.signal(abi.SIGTERM, handler))::u64;
+        ret 1;
+    }
     if (io.streq(name, "exec\0") != 0) {
         var first: u64 = 1;
         if (argc > 1 && io.streq(args[1], "--\0") != 0) { first = 2; }
@@ -875,6 +885,7 @@ fun wait_job(j: *Job) {
 
 fun is_builtin(name: *u8) u8 {
     if (io.streq(name, "cd\0") != 0 || io.streq(name, "pwd\0") != 0 ||
+        io.streq(name, "trap\0") != 0 ||
         io.streq(name, "exec\0") != 0 ||
         io.streq(name, "exit\0") != 0 || io.streq(name, "jobs\0") != 0 || io.streq(name, "wait\0") != 0 ||
         io.streq(name, "history\0") != 0 || io.streq(name, "time\0") != 0 ||

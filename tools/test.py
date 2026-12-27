@@ -446,9 +446,12 @@ def with_stdsuite():
     import shutil
     fixtures = os.path.join(ROOT, "out", "headless", "std-fixtures")
     shutil.rmtree(fixtures, ignore_errors=True)
+    std = os.path.join(ROOT, "deps", "machos-std")
     for platform in ("darwin", "windows"):
-        shutil.copytree(os.path.join(ROOT, "deps", "machos-std", "src", "system", "os", platform),
+        shutil.copytree(os.path.join(std, "src", "system", "os", platform),
                         os.path.join(fixtures, "src", "system", "os", platform))
+    for path in ("src/system/os.mach", "OS-CONTRACT.md", "mach.toml"):
+        shutil.copyfile(os.path.join(std, path), os.path.join(fixtures, path))
     put_test_tree(fixtures, "/root/std-fixtures")
     with open(os.path.join(ROOT, "out", "headless", "stdtest-tests.txt"), "w") as f:
         f.write("".join(f"{i} {name}\n" for i, name in enumerate(STD_SUITE)))
@@ -583,7 +586,7 @@ def tlssuite_steps():
 def stdsuite_steps():
     # Permission regressions must run as an ordinary owner, not uid 0.
     steps = ["wait:" + P, "send:adduser stdtest\\n", "wait:New password: ", "send:stdtest\\n", "wait:Again: ", "send:stdtest\\n", "wait:" + P,
-             "send:cp -r /root/std-fixtures/src /home/stdtest/src\\n", "wait:" + P,
+             "send:cp -r /root/std-fixtures/src /home/stdtest/src; cp /root/std-fixtures/OS-CONTRACT.md /home/stdtest/; cp /root/std-fixtures/mach.toml /home/stdtest/\\n", "wait:" + P,
              "send:su stdtest\\n", r"wait:stdtest@[^\r\n :]+:[^\r\n]*[$] ",
              f"send:cd /home/stdtest; runtests /bin/stdsuite 0 {len(STD_SUITE) - 1}\\n"]
     for i in range(len(STD_SUITE)):

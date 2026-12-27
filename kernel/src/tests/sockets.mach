@@ -79,6 +79,23 @@ test regression__queues_rearm_unread_data_and_report_half_close_without_losing_w
     ret 0;
 }
 
+test regression__queue_watches_only_its_own_children_without_reaping_them {
+    val q: u64 = call(abi.QUEUE_CREATE, 0, 0, 0);
+    if (abi.is_err(q) != 0) { ret 1; }
+    if (sys.raw(abi.QUEUE_CTL, q, abi.QUEUE_WATCH_CHILD, 1, 0, 71) != abi.err(abi.E_NOENT)) { ret 2; }
+    val program: *u8 = "/bin/true";
+    val pid: u64 = sys.spawn(program, io.len(program), program, io.len(program) + 1, nil);
+    if (abi.is_err(pid) != 0) { ret 3; }
+    if (sys.raw(abi.QUEUE_CTL, q, abi.QUEUE_WATCH_CHILD, pid, 0, 72) != 0) { ret 4; }
+    var ev: abi.QueueEvent;
+    if (sys.raw(abi.QUEUE_WAIT, q, (?ev)::u64, 1, 1000, 0) != 1 || ev.context != 72) { ret 5; }
+    if (sys.raw(abi.QUEUE_WAIT, q, (?ev)::u64, 1, 0, 0) != 0) { ret 6; }
+    if (sys.wait(pid) != 0) { ret 7; }
+    if (sys.raw(abi.QUEUE_CTL, q, abi.QUEUE_UNWATCH_CHILD, pid, 0, 0) != 0) { ret 8; }
+    sys.close(q);
+    ret 0;
+}
+
 test regression__nonblocking_connect_completes_through_a_readiness_queue {
     val listener: u64 = call(abi.SOCKET, abi.AF_INET, abi.SOCK_STREAM, 0);
     if (abi.is_err(listener) != 0) { ret 1; }
@@ -570,6 +587,10 @@ test regression__symlink_nofollow_and_loop_refusals {
     if (sys.stat(pathname, length, ?st) != abi.err(abi.E_LOOP)) { ret 3; }
     if (sys.open(pathname, length, abi.O_READ | abi.O_NOFOLLOW) != abi.err(abi.E_LOOP)) { ret 4; }
     if (sys.raw(abi.CHMOD, pathname::u64, length, 0, 1, 0) != abi.err(abi.E_NOTSUP)) { ret 5; }
+    var target: [512]u8;
+    if (sys.raw(abi.READLINK, pathname::u64, length, (?target[0])::u64, length, 0) != abi.err(abi.E_RANGE)) { ret 7; }
+    if (sys.raw(abi.READLINK, pathname::u64, length, (?target[0])::u64, length + 1, 0) != length) { ret 8; }
+    if (io.streq(?target[0], pathname) == 0) { ret 9; }
     if (sys.remove(pathname, length) != 0) { ret 6; }
     ret 0;
 }
