@@ -32,18 +32,22 @@ Use matching code and variable images.
 
 ```sh
 tools/iso.sh out/machos-local.iso
-tools/boot.sh out/install-target.img
+tools/run.sh --boot out/install-target.img
 ```
 
-The ISO script builds one hybrid release live image with both SeaBIOS and OVMF boot paths. `tools/headless.py --firmware bios --boot IMAGE` runs SeaBIOS; `--media cdrom` or `--media usb` selects optical or USB media. `tools/boot.sh` boots an existing image without rebuilding its contents. See [installation](installation.md) for a disposable target-disk example.
+The ISO script builds one hybrid release live image with both SeaBIOS and OVMF boot paths. `tools/headless.py --firmware bios --boot IMAGE` runs SeaBIOS; `--media cdrom` or `--media usb` selects optical or USB media. `tools/run.sh --boot IMAGE` boots an existing image without rebuilding its contents. See [installation](installation.md) for a disposable target-disk example.
 
 ## Tests
 
 ```sh
+python3 tools/test.py --host
+python3 tools/test.py --host cabundle wiki
 python3 tools/test.py -p release machboot-config machboot-config-boots
 python3 tools/test.py -p release bios-smp bios-live-cd bios-live-usb bios-live-install bios-installed-boot bios-installed-rescue bios-installed-reboot bios-installed-verbose bios-installed-uefi
 python3 tools/test.py -p release
 ```
+
+Use `--host` for the `deps`, `cabundle`, `wiki` and `scripts` checks. The dependency checks build an isolated checkout. With no names, `--host` runs all four groups.
 
 Named tests run focused scenarios; no names selects the full suite. The runner builds the selected profile, boots QEMU guests, drives their serial consoles, and checks output. Some scenarios require an earlier scenario's disk, so select related setup and follow-up tests together.
 
@@ -57,7 +61,8 @@ Documentation-only changes need checks for links, formatting, and command accura
 
 ## Debugging tools
 
-- `tools/gdb.sh`: boot paused with a GDB stub on port 1234.
+- `tools/run.sh --gdb`: boot paused with a GDB stub on port 1234.
+- `tools/mount.sh [IMAGE]` mounts the disk and `tools/mount.sh --unmount [IMAGE]` detaches it.
 - `tools/put.sh FILE [DEST] [IMAGE]`: copy a file into an offline disk image.
 - `tools/headless.py --help`: inspect the serial test driver's options.
 

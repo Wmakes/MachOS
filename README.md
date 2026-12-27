@@ -167,6 +167,7 @@ tools/run.sh              # Build a disk image and boot it in QEMU
 tools/run.sh release      # Build and boot an optimized release
 tools/run.sh --fresh      # Start with a fresh disk image
 tools/iso.sh              # Build the live ISO (out/machos.iso)
+tools/test.py --host      # Run host checks for dependencies, CA bundles, wiki and scripts
 tools/test.py             # Run all tests
 tools/test.py -p release  # Run the full release suite used by CI
 tools/test.py wget tcp    # Run only the specified tests
@@ -177,10 +178,11 @@ tools/test.py wget tcp    # Run only the specified tests
 ## Debugging
 
 ```
-tools/gdb.sh                    # boot paused, with a gdb stub on :1234
-tools/mount.sh                  # mount the dev disk on the host, without sudo
-tools/put.sh FILE               # copy a file onto the disk image
-tools/boot.sh IMAGE|/dev/sdX    # boot an existing install as it is
+tools/run.sh --gdb             # boot paused, with a GDB stub on :1234
+tools/run.sh --boot IMAGE      # boot an existing install
+tools/mount.sh                 # mount the dev disk on the host, without sudo
+tools/mount.sh --unmount       # unmount and detach the dev disk
+tools/put.sh FILE              # copy a file onto the disk image
 ```
 
 ## Layout

@@ -74,7 +74,7 @@ Restart and select the target disk in the firmware boot menu. Remove or deselect
 For the QEMU target created above, shut down the development guest and boot the image on the host:
 
 ```sh
-tools/boot.sh out/install-target.img
+tools/run.sh --boot out/install-target.img
 ```
 
 Check the installed system:
