@@ -91,3 +91,9 @@ out = "{project.work}/drbg-tests"
 targets = ["host"]
 link = []
 need = []
+
+[dep.std]
+path = "../deps/machos-std"
+
+[dep.crypto]
+path = "../deps/mach-crypto"

@@ -1870,10 +1870,14 @@ TESTS.append(("password-migration", False, True,
               ["wait:" + P, "send:adduser legacy\\n", "wait:New password: ", "send:initial\\n", "wait:Again: ", "send:initial\\n", "wait:" + P,
                "send:grep 'root:' /etc/shadow > /tmp/root-shadow; cp /tmp/root-shadow /etc/shadow; echo 'legacy::' >> /etc/shadow; exit\\n",
                "login:legacy:changed", "wait:legacy@.*[$] ", "send:id; exit\\n", "login:root:machos", "wait:" + P,
+               "send:echo 'legacy:$sha256$5000$000102030405060708090a0b0c0d0e0f$33762578fe6bd62a6c72b55925813ae2119c6ae62258b2c7b79a1338d6e8ac3d:' > /tmp/legacy; grep 'root:' /etc/shadow >> /tmp/legacy; cp /tmp/legacy /etc/shadow; exit\\n",
+               "wait:login: ", "send:legacy\\n", "wait:Password: ", "send:wrong\\n", "wait:Login incorrect",
+               "login:legacy:test-password", "wait:legacy@.*[$] ", "send:exit\\n", "login:root:machos", "wait:" + P,
+               "send:grep -F 'legacy:$pbkdf2-sha256$600000$' /etc/shadow; exit\\n", "login:legacy:test-password", "wait:legacy@.*[$] ", "send:exit\\n", "login:root:machos", "wait:" + P,
                "send:echo 'legacy:!:' > /tmp/locked; grep 'root:' /etc/shadow >> /tmp/locked; cp /tmp/locked /etc/shadow; exit\\n",
                "wait:login: ", "send:legacy\\n", "wait:Password: ", "send:changed\\n", "wait:Login incorrect",
                "login:root:machos", "wait:" + P, "send:sync\\n", "wait:" + P],
-              ["adduser: added legacy", "A password is required", "uid=1000(legacy)", "Login incorrect"]))
+              ["adduser: added legacy", "A password is required", "uid=1000(legacy)", "Login incorrect", "legacy:$pbkdf2-sha256$600000$", "Login incorrect"]))
 
 
 TESTS.append(("mpm", False, True,

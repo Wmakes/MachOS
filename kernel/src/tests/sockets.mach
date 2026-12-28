@@ -666,3 +666,94 @@ test regression__ext2_fast_symlinks_resolve_and_release_without_freeing_text {
     if (sys.stat("/etc/motd", 9, ?st) != 0 || st.kind != abi.KIND_FILE || st.size == 0) { ret 4; }
     ret 0;
 }
+
+# Password derivation known answers are independently generated with Python hashlib.
+use sdk.users;
+
+test password__known_answers_and_malformed_records {
+    val legacy: *u8 = "$sha256$5000$000102030405060708090a0b0c0d0e0f$33762578fe6bd62a6c72b55925813ae2119c6ae62258b2c7b79a1338d6e8ac3d";
+    val modern: *u8 = "$pbkdf2-sha256$2$000102030405060708090a0b0c0d0e0f$4798b890c0fe6dfa6e895d6dbae10e7a731ca257906c7c3796288c3ee697493f";
+    if (users.matches(legacy, io.len(legacy), "test-password", 13) == 0) { ret 1; }
+    if (users.matches(modern, io.len(modern), "test-password", 13) == 0) { ret 2; }
+    if (users.matches(modern, io.len(modern), "wrong", 5) != 0) { ret 3; }
+    var damaged: [128]u8;
+    val n: u64 = io.len(modern);
+    io.copy(?damaged[0], modern, n);
+    damaged[17] = 'g';
+    if (users.matches(?damaged[0], n, "test-password", 13) != 0) { ret 4; }
+    val excessive: *u8 = "$pbkdf2-sha256$1000001$000102030405060708090a0b0c0d0e0f$0000000000000000000000000000000000000000000000000000000000000000";
+    if (users.matches(excessive, io.len(excessive), "x", 1) != 0) { ret 5; }
+    if (users.matches(modern, n - 1, "test-password", 13) != 0) { ret 6; }
+    val overflow: *u8 = "$sha256$18446744073709551617$000102030405060708090a0b0c0d0e0f$0000000000000000000000000000000000000000000000000000000000000000";
+    if (users.matches(overflow, io.len(overflow), "x", 1) != 0) { ret 7; }
+    var fresh: [129]u8;
+    fresh[128] = 77;
+    val length: u64 = users.hash("test-password", 13, ?fresh[0]);
+    if (length != 119 || fresh[length] != 0 || fresh[128] != 77) { ret 8; }
+    var before: abi.Timespec;
+    var after: abi.Timespec;
+    sys.raw(abi.CLOCK, abi.CLOCK_MONOTONIC, (?before)::u64, 0, 0, 0);
+    if (users.matches(?fresh[0], length, "test-password", 13) == 0) { ret 9; }
+    sys.raw(abi.CLOCK, abi.CLOCK_MONOTONIC, (?after)::u64, 0, 0, 0);
+    var number: [32]u8;
+    val ns: u64 = (after.sec - before.sec) * 1000000000 + after.nsec - before.nsec;
+    io.msg("PBKDF2 verification milliseconds ");
+    io.outn(?number[0], io.fmt_dec(ns / 1000000, ?number[0]));
+    io.msg("\n");
+    ret 0;
+}
+
+fun password_fixture(path: *u8, record: *u8) u8 {
+    val fd: u64 = sys.open_mode(path, io.len(path), abi.O_WRITE | abi.O_CREATE | abi.O_TRUNC, 0x180);
+    if (abi.is_err(fd) != 0) { ret 0; }
+    val written: u8 = io.write_all(fd, record, io.len(record));
+    sys.close(fd);
+    ret written;
+}
+
+test password__migration_preserves_concurrent_changes_and_failed_writes {
+    val path: *u8 = "/tmp/password-shadow";
+    val legacy: *u8 = "$sha256$5000$000102030405060708090a0b0c0d0e0f$33762578fe6bd62a6c72b55925813ae2119c6ae62258b2c7b79a1338d6e8ac3d";
+    val record: *u8 = "tester:$sha256$5000$000102030405060708090a0b0c0d0e0f$33762578fe6bd62a6c72b55925813ae2119c6ae62258b2c7b79a1338d6e8ac3d:aging-data\nother:!:\n";
+    fin { sys.remove(path, io.len(path)); }
+    var snapshot: [128]u8;
+    val length: u64 = io.len(legacy);
+    io.copy(?snapshot[0], legacy, length + 1);
+    if (password_fixture(path, record) == 0) { ret 1; }
+    if (users.authenticate_in(path, "tester", 6, ?snapshot[0], length, "wrong", 5) != abi.NO_ID) { ret 2; }
+    if (password_fixture(path, "tester:!:aging-data\nother:!:\n") == 0) { ret 3; }
+    if (users.authenticate_in(path, "tester", 6, ?snapshot[0], length, "test-password", 13) != abi.NO_ID) { ret 4; }
+    if (password_fixture(path, record) == 0) { ret 5; }
+    val upgraded: u64 = users.authenticate_in(path, "tester", 6, ?snapshot[0], length, "test-password", 13);
+    if (upgraded != 119) { ret 6; }
+    var contents: [512]u8;
+    val fd: u64 = sys.open(path, io.len(path), abi.O_READ);
+    val n: u64 = sys.read(fd, ?contents[0], 511);
+    sys.close(fd);
+    if (n != 147 || io.eq(?contents[7], 15, "$pbkdf2-sha256$", 15) == 0) { ret 7; }
+    if (io.eq(?contents[126], n - 126, ":aging-data\nother:!:\n", 21) == 0) { ret 8; }
+    if (io.eq(?contents[7], upgraded, ?snapshot[0], upgraded) == 0 || snapshot[upgraded] != 0) { ret 9; }
+    if (password_fixture(path, record) == 0) { ret 10; }
+    if (users.authenticate_in(path, "tester", 6, ?snapshot[0], upgraded, "test-password", 13) != abi.NO_ID) { ret 11; }
+    io.copy(?snapshot[0], legacy, length + 1);
+    val temp: *u8 = "/tmp/password-shadow.lock";
+    if (password_fixture(temp, "held") == 0) { ret 12; }
+    val busy: u64 = users.authenticate_in(path, "tester", 6, ?snapshot[0], length, "test-password", 13);
+    sys.remove(temp, io.len(temp));
+    if (busy != abi.NO_ID) { ret 13; }
+    var staging: [128]u8;
+    val prefix: *u8 = "/tmp/password-shadow.tmp.";
+    val size: u64 = io.len(prefix);
+    io.copy(?staging[0], prefix, size);
+    val end: u64 = size + io.fmt_dec(sys.getpid(), ?staging[size]);
+    staging[end] = 0;
+    if (password_fixture(?staging[0], "keep") == 0) { ret 14; }
+    fin { sys.remove(?staging[0], end); }
+    val unchanged: u64 = users.authenticate_in(path, "tester", 6, ?snapshot[0], length, "test-password", 13);
+    if (unchanged != length || io.eq(?snapshot[0], unchanged, legacy, length) == 0) { ret 15; }
+    val reader: u64 = sys.open(path, io.len(path), abi.O_READ);
+    val got: u64 = sys.read(reader, ?contents[0], 511);
+    sys.close(reader);
+    if (io.eq(?contents[0], got, record, io.len(record)) == 0) { ret 16; }
+    ret 0;
+}

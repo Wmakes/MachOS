@@ -2,8 +2,8 @@
 #   /etc/passwd  name:x:uid:gid:full name:home:shell   (readable by all)
 #   /etc/group   name:x:gid:members
 #   /etc/shadow  name:hash:                            (root only, 0600)
-# a hash is $sha256$ROUNDS$SALT$DIGEST (hex): SHA-256 of salt + password,
-# then ROUNDS - 1 more times of digest + salt + password. an empty hash
+# new hashes are $pbkdf2-sha256$ROUNDS$SALT$DIGEST (hex). Legacy
+# $sha256$ hashes are accepted and upgraded after authentication. An empty hash
 # means no password; "!" or "*" means the account is locked
 
 use abi:    sdk.abi;
@@ -11,7 +11,13 @@ use sys:    sdk.sys;
 use io:     sdk.io;
 use sha256: sdk.sha256;
 
-pub val ROUNDS: u64 = 5000;
+use crypto.pbkdf2;
+use crypto.contracts;
+use std.types.size.usize;
+
+pub val ROUNDS: u64 = 600000;
+val PREFIX: *u8 = "$pbkdf2-sha256$";
+val PREFIX_LEN: u64 = 15;
 
 pub rec User {
     name:      [32]u8;
@@ -217,18 +223,37 @@ fun digest(salt: *u8, pw: *u8, pn: u64, rounds: u64, out: *u8) {
         sha256.finish(?c, out);
         r = r + 1;
     }
+    $zeroize(?c, 1);
 }
 
-# hash a new password with a fresh salt into out (128 bytes); its length
+# Derive through mach-crypto, lifting the password into secret storage.
+fun derive(pw: *u8, pn: u64, salt: *u8, rounds: u64, out: *u8) u8 {
+    if (pn > 127) { ret 0; }
+    var secret: [128]^u8;
+    var result: [32]^u8;
+    fin { $zeroize(?secret[0], 128); $zeroize(?result[0], 32); }
+    var i: u64 = 0;
+    for (i < pn) { secret[i] = pw[i]; i = i + 1; }
+    val operation: contracts.Operation = pbkdf2.derive_sha256(
+        contracts.SecretBytes{data: ?secret[0], len: pn::usize},
+        contracts.Bytes{data: salt, len: 16}, rounds, 32,
+        contracts.SecretBuffer{data: ?result[0], capacity: 32});
+    if (operation.error != contracts.OK || operation.written != 32) { ret 0; }
+    i = 0;
+    for (i < 32) { out[i] = result[i]:>u8; i = i + 1; }
+    ret 1;
+}
+
+# hash a new password into 128 bytes, including NUL (119 bytes plus NUL today)
 pub fun hash(pw: *u8, pn: u64, out: *u8) u64 {
+    if (pn == 0 || pn > 127) { ret 0; }
     var salt: [16]u8;
-    if (sys.raw(abi.GETRANDOM, (?salt[0])::u64, 16, 0, 0, 0) != 16) { ret 0; }
     var d: [32]u8;
-    digest(?salt[0], pw, pn, ROUNDS, ?d[0]);
-    var n: u64 = 0;
-    io.copy(out, "$sha256$\0", 8);
-    n = 8;
-    n = n + io.fmt_dec(ROUNDS, ?out[n]);
+    fin { $zeroize(?salt[0], 16); $zeroize(?d[0], 32); }
+    if (sys.raw(abi.GETRANDOM, (?salt[0])::u64, 16, 0, 0, 0) != 16) { ret 0; }
+    if (derive(pw, pn, ?salt[0], ROUNDS, ?d[0]) == 0) { ret 0; }
+    io.copy(out, PREFIX, PREFIX_LEN);
+    var n: u64 = PREFIX_LEN + io.fmt_dec(ROUNDS, ?out[PREFIX_LEN]);
     out[n] = 36;
     n = n + 1;
     hex(?salt[0], 16, ?out[n]);
@@ -259,23 +284,93 @@ pub fun stored(name: *u8, n: u64, out: *u8) u64 {
 # whether `pw` is the password of a stored hash (an empty hash takes any)
 pub fun matches(h: *u8, hn: u64, pw: *u8, pn: u64) u8 {
     if (hn == 0) { ret 1; }
-    if (hn < 10 || io.eq(h, 8, "$sha256$\0", 8) == 0) { ret 0; }
-    var i: u64 = 8;
+    if (h == nil || pw == nil || hn > 127 || pn > 127) { ret 0; }
+    var start: u64 = 8;
+    var modern: u8 = 0;
+    if (hn >= PREFIX_LEN && io.eq(h, PREFIX_LEN, PREFIX, PREFIX_LEN) != 0) {
+        start = PREFIX_LEN;
+        modern = 1;
+    } or (hn < 10 || io.eq(h, 8, "$sha256$", 8) == 0) { ret 0; }
+    var i: u64 = start;
     for (i < hn && h[i] != 36) { i = i + 1; }
-    var okk: u8 = 0;
-    val rounds: u64 = io.parse_dec(?h[8], i - 8, ?okk);
-    if (okk == 0 || rounds == 0 || rounds > 1000000 || i + 1 + 32 + 1 + 64 != hn) { ret 0; }
+    # Seven decimal digits also prevent parse_dec's unchecked integer overflow.
+    if (i == start || i - start > 7 || i + 98 != hn || h[i + 33] != 36) { ret 0; }
+    var valid: u8 = 0;
+    val rounds: u64 = io.parse_dec(?h[start], i - start, ?valid);
+    if (valid == 0 || rounds == 0 || rounds > 1000000) { ret 0; }
+    var k: u64 = i + 1;
+    for (k < hn) {
+        if (k != i + 33 && !((h[k] >= 48 && h[k] <= 57) || (h[k] >= 97 && h[k] <= 102))) { ret 0; }
+        k = k + 1;
+    }
     var salt: [16]u8;
-    var k: u64 = 0;
+    var d: [32]u8;
+    var expected: [32]u8;
+    fin { $zeroize(?salt[0], 16); $zeroize(?d[0], 32); $zeroize(?expected[0], 32); }
+    k = 0;
     for (k < 16) {
         salt[k] = (unhex_digit(h[i + 1 + k * 2]) << 4) | unhex_digit(h[i + 2 + k * 2]);
         k = k + 1;
     }
-    var d: [32]u8;
-    digest(?salt[0], pw, pn, rounds, ?d[0]);
-    var x: [64]u8;
-    hex(?d[0], 32, ?x[0]);
-    ret io.eq(?x[0], 64, ?h[i + 34], 64);
+    k = 0;
+    for (k < 32) {
+        expected[k] = (unhex_digit(h[i + 34 + k * 2]) << 4) | unhex_digit(h[i + 35 + k * 2]);
+        k = k + 1;
+    }
+    if (modern != 0) {
+        if (derive(pw, pn, ?salt[0], rounds, ?d[0]) == 0) { ret 0; }
+    } or { digest(?salt[0], pw, pn, rounds, ?d[0]); }
+    var different: ^u8 = 0;
+    k = 0;
+    for (k < 32) { different = different | (d[k] ^ expected[k]); k = k + 1; }
+    ret (different:>u8 == 0)::u8;
+}
+
+# Authenticate against a snapshot in a writable 128-byte hash buffer. Return
+# the verified length, or NO_ID on refusal. Only a committed upgrade changes h.
+pub fun authenticate(name: *u8, n: u64, h: *u8, hn: u64, pw: *u8, pn: u64) u64 {
+    ret authenticate_in("/etc/shadow", name, n, h, hn, pw, pn);
+}
+
+pub fun authenticate_in(path: *u8, name: *u8, n: u64, h: *u8, hn: u64, pw: *u8, pn: u64) u64 {
+    if (n == 0 || n > 31 || matches(h, hn, pw, pn) == 0) { ret abi.NO_ID; }
+    if (hn == 0) { ret 0; }
+    val legacy: u8 = io.eq(h, 8, "$sha256$", 8);
+    var replacement: [128]u8;
+    fin { $zeroize(?replacement[0], 128); }
+    var rn: u64 = 0;
+    if (legacy != 0) { rn = hash(pw, pn, ?replacement[0]); }
+
+    # Derive before taking the lock. A busy writer must never turn a stale
+    # snapshot into a successful login.
+    var lock: [512]u8;
+    var held: u64 = abi.NO_ID;
+    if (legacy != 0) {
+        held = lock_database(path, ?lock[0]);
+        if (abi.is_err(held) != 0) { ret abi.NO_ID; }
+    }
+    fin {
+        if (held != abi.NO_ID) { sys.close(held); sys.remove(?lock[0], io.len(?lock[0])); }
+    }
+    if (load(path) == 0) { ret abi.NO_ID; }
+    var s: u64 = 0;
+    var e: u64 = 0;
+    var fs: u64 = 0;
+    var fl: u64 = 0;
+    if (find_line(0, name, n, ?s, ?e) == 0 || field(s, e, 1, ?fs, ?fl) == 0) { ret abi.NO_ID; }
+    if (io.eq(?file[fs], fl, h, hn) == 0) { ret abi.NO_ID; }
+    if (rn == 0 || flen - fl + rn > CAP) { ret hn; }
+
+    # Replace only the hash field in the checked snapshot, preserving all
+    # other bytes. A failed write leaves the verified legacy hash in h.
+    var out: [16384]u8;
+    fin { $zeroize(?out[0], CAP); }
+    io.copy(?out[0], ?file[0], fs);
+    io.copy(?out[fs], ?replacement[0], rn);
+    io.copy(?out[fs + rn], ?file[fs + fl], flen - fs - fl);
+    if (write_database(path, ?out[0], flen - fl + rn, 0x180) == 0) { ret hn; }
+    io.copy(h, ?replacement[0], rn + 1);
+    ret rn;
 }
 
 pub fun locked(h: *u8, hn: u64) u8 {
@@ -283,18 +378,22 @@ pub fun locked(h: *u8, hn: u64) u8 {
     ret 0;
 }
 
+fun lock_database(path: *u8, lock: *u8) u64 {
+    val length: u64 = io.len(path);
+    if (length + 6 >= 512) { ret abi.err(abi.E_NAMETOOLONG); }
+    io.copy(lock, path, length);
+    io.copy(?lock[length], ".lock", 6);
+    ret sys.open_mode(lock, length + 5, abi.O_WRITE | abi.O_CREATE | abi.O_EXCL, 0x180);
+}
+
 # replace (or add) the line of `name` in `path` with `line` (no newline)
 fun put_line(path: *u8, key_field: u64, name: *u8, n: u64, line: *u8, ln: u64, mode: u64) u8 {
     var lock: [512]u8;
-    val length: u64 = io.len(path);
-    if (length + 6 >= 512) { ret 0; }
-    io.copy(?lock[0], path, length);
-    io.copy(?lock[length], ".lock\0", 6);
-    val held: u64 = sys.open_mode(?lock[0], length + 5, abi.O_WRITE | abi.O_CREATE | abi.O_EXCL, 0x180);
+    val held: u64 = lock_database(path, ?lock[0]);
     if (abi.is_err(held) != 0) { ret 0; }
     val result: u8 = put_line_locked(path, key_field, name, n, line, ln, mode);
     sys.close(held);
-    sys.remove(?lock[0], length + 5);
+    sys.remove(?lock[0], io.len(?lock[0]));
     ret result;
 }
 
@@ -328,7 +427,11 @@ fun put_line_locked(path: *u8, key_field: u64, name: *u8, n: u64, line: *u8, ln:
         out[o + ln] = 10;
         o = o + ln + 1;
     }
-    # Keep the old database intact until a complete replacement is ready.
+    ret write_database(path, ?out[0], o, mode);
+}
+
+# Keep the old database intact until a complete replacement is ready.
+fun write_database(path: *u8, out: *u8, o: u64, mode: u64) u8 {
     var temporary: [512]u8;
     val length: u64 = io.len(path);
     if (length + 32 >= 512) { ret 0; }
@@ -339,9 +442,9 @@ fun put_line_locked(path: *u8, key_field: u64, name: *u8, n: u64, line: *u8, ln:
     val h: u64 = sys.open_mode(?temporary[0], end,
         abi.O_WRITE | abi.O_CREATE | abi.O_EXCL, 0x180);
     if (abi.is_err(h) != 0) { ret 0; }
-    var good: u8 = io.write_all(h, ?out[0], o);
+    var good: u8 = io.write_all(h, out, o);
     if (good != 0 && abi.is_err(sys.raw(abi.FCHMOD, h, mode, 0, 0, 0)) != 0) { good = 0; }
-    sys.close(h);
+    if (abi.is_err(sys.close(h)) != 0) { good = 0; }
     if (good != 0 && abi.is_err(sys.rename(?temporary[0], end, path, length)) == 0) { ret 1; }
     sys.remove(?temporary[0], end);
     ret 0;
@@ -470,11 +573,10 @@ pub fun new_password(out: *u8) u64 {
         if (n == abi.NO_ID) { ret abi.NO_ID; }
         if (n == 0) { io.emsg("Password cannot be empty.\n\0"); cnt; }
         var again: [128]u8;
+        fin { $zeroize(?again[0], 128); }
         val m: u64 = read_secret("Again: \0", ?again[0], 127);
-        val same: u8 = io.eq(out, n, ?again[0], m);
-        var i: u64 = 0;
-        for (i < 128) { again[i] = 0; i = i + 1; }
         if (m == abi.NO_ID) { ret abi.NO_ID; }
+        val same: u8 = io.eq(out, n, ?again[0], m);
         if (same != 0) { ret n; }
         io.emsg("Passwords do not match.\n\0");
     }

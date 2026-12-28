@@ -7,19 +7,21 @@ use sdk.users;
 
 pub fun password(user: *users.User) u8 {
     var hash: [128]u8;
-    val n:    u64 = users.stored(?user.name[0], user.name_len, ?hash[0]);
-    if (n == abi.NO_ID || n == 0 || users.locked(?hash[0], n) != 0 || sys.isatty(abi.STDIN) == 0) { ret 0; }
+    val n: u64 = users.stored(?user.name[0], user.name_len, ?hash[0]);
+    ret (verify_password(user, ?hash[0], n) != abi.NO_ID)::u8;
+}
+
+fun verify_password(user: *users.User, hash: *u8, n: u64) u64 {
+    if (n == abi.NO_ID || n == 0 || users.locked(hash, n) != 0 || sys.isatty(abi.STDIN) == 0) { ret abi.NO_ID; }
     var secret: [128]u8;
-    val len:    u64 = users.read_secret("Password: \0", ?secret[0], 127);
-    var good:   u8  = 0;
-    if (len != abi.NO_ID && len != 0) { good = users.matches(?hash[0], n, ?secret[0], len); }
-    var i: u64 = 0;
-    for (i < 128) {
-        secret[i] = 0;
-        i         = i + 1;
+    val len: u64 = users.read_secret("Password: \0", ?secret[0], 127);
+    var verified: u64 = abi.NO_ID;
+    if (len != abi.NO_ID && len != 0) {
+        verified = users.authenticate(?user.name[0], user.name_len, hash, n, ?secret[0], len);
     }
-    if (good == 0) { sys.sleep(1000); }
-    ret good;
+    $zeroize(?secret[0], 128);
+    if (verified == abi.NO_ID) { sys.sleep(1000); }
+    ret verified;
 }
 
 fun directory(path: *u8, mode: u64) u8 {
@@ -56,7 +58,7 @@ pub fun approve(user: *users.User, seconds: u64, force: u8) u8 {
     var path: [80]u8;
     val n:    u64 = cache_path(user.uid, ?path[0]);
     var hash: [128]u8;
-    val hn:   u64 = users.stored(?user.name[0], user.name_len, ?hash[0]);
+    var hn:   u64 = users.stored(?user.name[0], user.name_len, ?hash[0]);
     if (hn == abi.NO_ID || hn == 0 || users.locked(?hash[0], hn) != 0) { ret 0; }
     var now: abi.Timespec;
     if (abi.is_err(sys.raw(abi.CLOCK, abi.CLOCK_MONOTONIC, (?now)::u64, 0, 0, 0)) != 0) { ret 0; }
@@ -79,7 +81,9 @@ pub fun approve(user: *users.User, seconds: u64, force: u8) u8 {
             }
         }
     }
-    if (password(user) == 0) { ret 0; }
+    # Cache only the verified hash or the replacement committed by migration.
+    hn = verify_password(user, ?hash[0], hn);
+    if (hn == abi.NO_ID) { ret 0; }
     if (n != 0 && seconds > 0) {
         var i: u64 = 0;
         for (i < 8) {

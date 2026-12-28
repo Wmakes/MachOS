@@ -45,6 +45,7 @@ fun session(u: *users.User) u64 {
     if (hn == 0) {
         io.msg("A password is required before starting this session.\n\0");
         var password: [128]u8;
+        fin { $zeroize(?password[0], 128); }
         val n: u64 = users.new_password(?password[0]);
         if (n == abi.NO_ID || users.set_password(?u.name[0], u.name_len, ?password[0], n) == 0) { ret 1; }
     }
@@ -122,16 +123,18 @@ fun main(argc: u64, argv: **u8) u64 {
         if (known != 0) { hn = users.stored(?name[0], n, ?h[0]); }
         if (known == 0 || hn == abi.NO_ID) { hn = 1; h[0] = 33; } # unknown: refuse after asking
         var pw: [128]u8;
+        fin { $zeroize(?pw[0], 128); }
         var pn: u64 = 0;
         if (hn > 0) {
             pn = users.read_secret("Password: \0", ?pw[0], 127);
             if (pn == abi.NO_ID) { ret 1; }
         }
-        if (users.locked(?h[0], hn) != 0 || users.matches(?h[0], hn, ?pw[0], pn) == 0) {
+        if (users.locked(?h[0], hn) != 0 || users.authenticate(?name[0], n, ?h[0], hn, ?pw[0], pn) == abi.NO_ID) {
             sys.sleep(1000);
             io.msg("Login incorrect\n\0");
             cnt;
         }
+        $zeroize(?pw[0], 128);
         ret session(?u);
     }
     ret 1;

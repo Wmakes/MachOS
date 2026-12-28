@@ -24,7 +24,9 @@ fun for_install(dir: *u8, name: *u8) u64 {
     val nl: u64 = io.len(name);
     for {
         var a: [128]u8;
+        fin { $zeroize(?a[0], 128); }
         var b: [128]u8;
+        fin { $zeroize(?b[0], 128); }
         io.msg("Choose a password for \0");
         io.out(name);
         io.msg(" on the new system\n\0");
@@ -83,6 +85,7 @@ fun main(argc: u64, argv: **u8) u64 {
         if (hn == abi.NO_ID || users.locked(?h[0], hn) != 0) { io.emsg("passwd: account is locked or unavailable\n\0"); ret 1; }
         if (hn > 0) {
             var old: [128]u8;
+            fin { $zeroize(?old[0], 128); }
             val on: u64 = users.read_secret("Current password: \0", ?old[0], 127);
             if (on == abi.NO_ID || users.matches(?h[0], hn, ?old[0], on) == 0) {
                 sys.sleep(1000);
@@ -92,6 +95,7 @@ fun main(argc: u64, argv: **u8) u64 {
         }
     }
     var a: [128]u8;
+    fin { $zeroize(?a[0], 128); }
     val an: u64 = users.new_password(?a[0]);
     if (an == abi.NO_ID) { ret 1; }
     if (users.set_password(target, tn, ?a[0], an) == 0) {

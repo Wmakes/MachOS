@@ -33,8 +33,9 @@ fun main(argc: u64, argv: **u8) u64 {
         }
         if (hn > 0) {
             var pw: [128]u8;
+            fin { $zeroize(?pw[0], 128); }
             val pn: u64 = users.read_secret("Password: \0", ?pw[0], 127);
-            if (pn == abi.NO_ID || users.matches(?h[0], hn, ?pw[0], pn) == 0) {
+            if (pn == abi.NO_ID || users.authenticate(target, tn, ?h[0], hn, ?pw[0], pn) == abi.NO_ID) {
                 sys.sleep(1000);
                 io.emsg("su: wrong password\n\0");
                 ret 1;
@@ -47,6 +48,7 @@ fun main(argc: u64, argv: **u8) u64 {
     if (stored == 0) {
         io.msg("A password is required for this account.\n\0");
         var password: [128]u8;
+        fin { $zeroize(?password[0], 128); }
         val n: u64 = users.new_password(?password[0]);
         if (n == abi.NO_ID || users.set_password(target, tn, ?password[0], n) == 0) { ret 1; }
     }
