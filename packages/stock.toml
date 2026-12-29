@@ -32,6 +32,10 @@ tools = ["wiki"]
 tools = ["install"]
 dependencies = ["coreutils", "diskutils", "accounts"]
 
+[package.machos-firmware]
+tools = []
+trees = ["usr/lib/firmware"]
+
 [package.machos-kernel]
 version = "0.9.8"
 protected = true

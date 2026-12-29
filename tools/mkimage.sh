@@ -154,12 +154,14 @@ else
     if ! debugfs -R "stat /bin/update" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
         echo "rm /bin/update" >> "$CMDS"
     fi
-    for d in /etc/ssl /etc/ssl/certs /usr /usr/lib /usr/lib/machboot /usr/share /usr/share/wiki; do
-        if debugfs -R "stat $d" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
-            echo "mkdir $d" >> "$CMDS"
+    # Keep files and notices in sync with the refreshed stock package records.
+    STOCK_DIRS=$(cd "$ROOTFS" && find usr/lib/firmware usr/share/wiki usr/share/licenses -type d)
+    for d in etc/ssl etc/ssl/certs usr usr/lib usr/lib/machboot usr/share $STOCK_DIRS; do
+        if debugfs -R "stat /$d" "$ROOTIMG" 2>&1 | grep -q "File not found"; then
+            echo "mkdir /$d" >> "$CMDS"
         fi
     done
-    for d in bin boot etc/ssl/certs usr/lib/machboot usr/share/wiki; do
+    for d in bin boot etc/ssl/certs usr/lib/machboot $STOCK_DIRS; do
         for f in "$ROOTFS/$d"/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
@@ -169,7 +171,7 @@ else
         done
     done
     debugfs -w -f "$CMDS" "$ROOTIMG" >/dev/null 2>&1
-    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm usr/lib/machboot usr/share/wiki -mindepth 1 | sed 's|^|/|')"
+    owned_by_root "$ROOTIMG" "$(cd "$ROOTFS" && find bin boot etc/ssl etc/mpm var/lib/mpm usr/lib/machboot usr/lib/firmware usr/share/wiki usr/share/licenses -mindepth 1 | sed 's|^|/|')"
     dd if="$ROOTIMG" of="$IMG" bs=512 seek="$ROOT_START" conv=notrunc 2>/dev/null
     rm -f "$ROOTIMG" "$CMDS"
 fi

@@ -336,7 +336,11 @@ def with_mpm_repository(system=False):
         manifest = (Path(ROOT) / "kernel/mach.toml").read_text().replace(
             'version = "' + OS_VERSION + '"', 'version = "' + NEXT_OS_VERSION + '"', 1)
         shutil.copytree(Path(ROOT) / "kernel/src", project / "src", dirs_exist_ok=True)
-        manifest = manifest.replace('path = "../sdk"', 'path = ' + json.dumps(str(Path(ROOT) / "sdk")))
+        # The upgrade kernel builds outside the original manifest directory.
+        for dependency in tomllib.loads(manifest)["dep"].values():
+            path = dependency["path"]
+            absolute = (Path(ROOT) / "kernel" / path).resolve()
+            manifest = manifest.replace("path = " + json.dumps(path), "path = " + json.dumps(str(absolute)))
         (project / "mach.toml").write_text(manifest)
         subprocess.run(["mach", "dep", "pull", str(project)], cwd=ROOT, check=True, stdout=subprocess.PIPE)
         subprocess.run(["mach", "build", str(project), "-a", "kernel", "-t", "kernel", "-p", PROFILE[0]], cwd=ROOT, check=True)
@@ -1337,6 +1341,13 @@ TESTS = [
      ["usb: 1 xhci controller(s), 1 keyboard(s)", "zyz", "c4 85", "USB_kbd ok!", "USB_kbd Xok!", "junk^C",
       "[xxxxxxxxxx"]),
 
+    # A separate controller for the keyboard, with DMA pages above 4 GiB.
+    ("usb-multi-controller", False, False,
+     USB_BARE + ["--qemu=-m", "--qemu=5G", "--qemu=-device", "--qemu=qemu-xhci,id=second",
+                 "--qemu=-device", "--qemu=usb-kbd,bus=second.0",
+                 "wait:" + P, "keys:echo second_controller<ret>", "wait:" + P],
+     ["usb: 2 xhci controller(s), 1 keyboard(s)", "second_controller\nroot"]),
+
     # the keyboard two hubs deep, next to a mouse
     ("usb-hub", False, False,
      USB_HUB + ["wait:" + P, "keys:echo Behind_hubs<ret>", "wait:" + P],
@@ -1632,8 +1643,10 @@ TESTS = [
 
     ("ntp", False, False,
      ["--prep", ntp_server, "--boot", disk,
-      "wait:" + P, "send:date -u; ntpdate -q -p 8123 10.0.2.2\\n", "wait:" + P],
-     ["ntpdate: time set to 1893456000 from 10.0.2.2", "2030-01-01 00:00:00 UTC",
+      # The clock advances while the first login hashes the root password.
+      "wait:" + P, "send:date -u; ntpdate -q -p 8123 10.0.2.2\\n",
+      "wait:2030-01-01 00:00:0[0-5] UTC", "wait:" + P],
+     ["ntpdate: time set to 1893456000 from 10.0.2.2",
       "ntpdate: server time 1893456000 from 10.0.2.2"]),
 
     ("tcp", False, False,
@@ -1878,6 +1891,15 @@ TESTS.append(("password-migration", False, True,
                "wait:login: ", "send:legacy\\n", "wait:Password: ", "send:changed\\n", "wait:Login incorrect",
                "login:root:machos", "wait:" + P, "send:sync\\n", "wait:" + P],
               ["adduser: added legacy", "A password is required", "uid=1000(legacy)", "Login incorrect", "legacy:$pbkdf2-sha256$600000$", "Login incorrect"]))
+
+
+TESTS.append(("firmware", False, True,
+              ["wait:" + P,
+               "send:mpm info machos-firmware; sha256sum /usr/lib/firmware/realtek/rtl8125b.bin; grep Realtek /usr/lib/firmware/realtek/rtl8125b.LICENSE\\n", "wait:" + P,
+               "send:mpm remove machos-firmware; echo removal-status $?; test -e /usr/lib/firmware/realtek/rtl8125b.bin; echo firmware-status $?; test -e /usr/lib/firmware/realtek/rtl8125b.LICENSE; echo notice-status $?; mpm info machos-base; sync\\n", "wait:" + P],
+              ["mpm: installed files verified", "0884f9e81e3eb2c57b0ed26afb227d8b7e978041f5e8845c9bb1175a30384f6a",
+               "Realtek Semiconductor Corporation", "removal-status 0", "firmware-status 1", "notice-status 1",
+               "mpm: installed files verified"]))
 
 
 TESTS.append(("mpm", False, True,
@@ -2411,6 +2433,10 @@ def run(name, keep, fsck, steps, expect, profile):
     os.makedirs(os.path.join(ROOT, "out", "headless"), exist_ok=True)
     with open(os.path.join(ROOT, "out", "headless", name + ".log"), "w") as f:
         f.write(out)
+    if name == "usb-multi-controller":
+        starts = [float(t) for t in re.findall(r"\[\s*(\d+\.\d+)\] xhci: xHCI ", out)]
+        if len(starts) != 2 or starts[1] - starts[0] < 0.2:
+            problems.append("first xHCI controller did not wait 200 ms for port power")
     if name == "https" or name.endswith("-https"):
         timings = [float(value) for value in re.findall(r"\breal\s+(\d+\.\d+)s", out)]
         if len(timings) < 2:

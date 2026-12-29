@@ -133,20 +133,21 @@ fun wr64(a: u64, v: u64) {
     wr(a + 4, (v >> 32)::u32);
 }
 
-# roughly `ms` milliseconds: a write to port 0x80 takes about a microsecond
-# (interrupts are off while devices are set up, so the timer cannot be used)
+# The TSC is calibrated before PCI probing and works with interrupts off.
 fun sleep_ms(ms: u64) {
-    var i: u64 = 0;
-    for (i < ms * 1000) {
-        cpu.outb(0x80, 0);
-        i = i + 1;
-    }
+    cpu.delay_us(ms * 1000);
 }
 
 fun spin_until(a: u64, mask: u32, want: u32) u8 {
+    val start: u64 = cpu.rdtsc();
+    val hz: u64 = cpu.tsc_hz();
     var i: u64 = 0;
     for (i < 100000000) {
-        if ((rd(a) & mask) == want) { ret 1; }
+        val v: u32 = rd(a);
+        if (v == 0xFFFFFFFF) { ret 0; }
+        if ((v & mask) == want) { ret 1; }
+        if (hz != 0 && cpu.rdtsc() - start >= hz) { ret 0; }
+        cpu.pause();
         i = i + 1;
     }
     ret 0;
@@ -1273,28 +1274,41 @@ pub fun stor_flush(i: u64) u8 {
 }
 
 # take the controller from the firmware (the USB legacy support capability)
-fun handoff(c: *Ctrl) {
+fun handoff(c: *Ctrl) u8 {
     var off: u64 = ((rd(c.cap + 0x10) >> 16) & 0xFFFF)::u64 * 4;
     var guard: u64 = 0;
     for (off != 0 && guard < 64) {
         val a: u64 = c.cap + off;
         val v: u32 = rd(a);
+        if (v == 0xFFFFFFFF) { ret 0; }
         if ((v & 0xFF) == 1) {
             wr(a, v | (1 << 24));                 # OS owned
-            spin_until(a, (1 << 16), 0);          # until the BIOS lets go
-            wr(a + 4, rd(a + 4) & 0xFFFF1FEE);    # no more SMIs
-            ret;
+            if (spin_until(a, 1 << 16, 0) == 0) { ret 0; }
+            # Disable legacy SMIs and acknowledge pending SMI events.
+            wr(a + 4, (rd(a + 4) & 0x000E1FEE) | 0xE0000000);
+            ret 1;
         }
         val next: u64 = ((v >> 8) & 0xFF)::u64;
-        if (next == 0) { ret; }
+        if (next == 0) { ret 1; }
         off = off + next * 4;
         guard = guard + 1;
     }
+    ret (off == 0)::u8;
+}
+
+fun failed(stage: *u8) u8 {
+    kprint.warn("xhci\0");
+    kprint.puts(stage);
+    kprint.puts(" failed\n\0");
+    ret 0;
 }
 
 fun setup(c: *Ctrl, dev: *pci.Device) u8 {
+    val base: u64 = pci.bar(dev, 0);
+    if (base == 0 || (pci.read32(dev, 0x10) & 1) != 0) { ret failed("BAR0\0"); }
     pci.enable(dev);
-    c.cap = vmm.map_phys(pci.bar(dev, 0), 0x10000, 1);
+    c.cap = vmm.map_phys(base, 0x10000, 1);
+    if (rd(c.cap) == 0xFFFFFFFF || (rd(c.cap) & 0xFF) == 0) { ret failed("register access\0"); }
     c.op = c.cap + (rd(c.cap) & 0xFF)::u64;
     c.rt = c.cap + (rd(c.cap + 0x18) & ~0x1F::u32)::u64;
     c.db = c.cap + (rd(c.cap + 0x14) & ~3::u32)::u64;
@@ -1305,7 +1319,7 @@ fun setup(c: *Ctrl, dev: *pci.Device) u8 {
     c.ports = ((hcs1 >> 24) & 0xFF)::u64;
     c.csz = 32;
     if ((rd(c.cap + 0x10) & 4) != 0) { c.csz = 64; }
-    handoff(c);
+    if (handoff(c) == 0) { ret failed("firmware handoff\0"); }
     kprint.info("xhci\0");
     kprint.puts("xHCI \0");
     val ver: u32 = rd(c.cap) >> 16;
@@ -1323,10 +1337,10 @@ fun setup(c: *Ctrl, dev: *pci.Device) u8 {
 
     # stop, reset, wait until it is ready
     wr(c.op, rd(c.op) & ~1::u32);
-    if (spin_until(c.op + 4, 1, 1) == 0) { ret 0; }
+    if (spin_until(c.op + 4, 1, 1) == 0) { ret failed("stop\0"); }
     wr(c.op, 2);
-    if (spin_until(c.op, 2, 0) == 0) { ret 0; }
-    if (spin_until(c.op + 4, 1 << 11, 0) == 0) { ret 0; }
+    if (spin_until(c.op, 2, 0) == 0) { ret failed("reset\0"); }
+    if (spin_until(c.op + 4, 1 << 11, 0) == 0) { ret failed("controller ready\0"); }
 
     wr(c.op + 0x38, c.slots::u32);
     c.dcbaa = pmm.alloc();
@@ -1361,7 +1375,7 @@ fun setup(c: *Ctrl, dev: *pci.Device) u8 {
     wr64(ir + 0x18, c.ev);
     wr64(ir + 0x10, erst);
     wr(c.op, 1); # run (interrupts stay off: we poll)
-    if (spin_until(c.op + 4, 1, 0) == 0) { ret 0; }
+    if (spin_until(c.op + 4, 1, 0) == 0) { ret failed("start\0"); }
 
     # power every root port and give devices time to show up
     var p: u64 = 1;
