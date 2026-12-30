@@ -1,0 +1,68 @@
+# SCSI packet commands shared by the IDE and AHCI optical transports.
+
+use cpu: machos.arch.x86_64.cpu;
+use mem: machos.kern.mem;
+
+pub val BLOCK: u64 = 2048;
+
+pub def Packet: fun(u64, *u8, u64, u64) u8;
+
+fun be32(p: *u8) u64 {
+    ret (p[0]::u64 << 24) | (p[1]::u64 << 16) | (p[2]::u64 << 8) | p[3]::u64;
+}
+
+# Number of logical blocks on the medium; 0 if absent or unsupported.
+pub fun capacity(send: Packet, ctx: u64) u64 {
+    var cdb: [16]u8;
+    var data: [18]u8;
+    var tries: u64 = 0;
+    for (tries < 6) {
+        mem.fill((?cdb[0])::u64, 0, 16);
+        cdb[0] = 0x25; # READ CAPACITY(10)
+        if (send(ctx, ?cdb[0], (?data[0])::u64, 8) != 0) {
+            if (be32(?data[4]) != BLOCK || be32(?data[0]) == 0xffffffff) { ret 0; }
+            ret be32(?data[0]) + 1;
+        }
+        mem.fill((?cdb[0])::u64, 0, 16);
+        cdb[0] = 3; # REQUEST SENSE (clears unit attention after reset)
+        cdb[4] = 18;
+        if (send(ctx, ?cdb[0], (?data[0])::u64, 18) != 0) {
+            # Some drives report the previous no-medium condition first
+            # after insertion, then unit attention. Retry after sensing it.
+            if (data[12] == 4) { cpu.delay_us(250000); }
+        }
+        cpu.delay_us(10000);
+        tries = tries + 1;
+    }
+    ret 0;
+}
+
+# Lock a mounted medium against its physical eject button, where supported.
+pub fun prevent(send: Packet, ctx: u64, lock: u8) u8 {
+    var cdb: [16]u8;
+    cdb[0] = 0x1e; # PREVENT ALLOW MEDIUM REMOVAL
+    cdb[4] = lock & 1;
+    ret send(ctx, ?cdb[0], 0, 0);
+}
+
+# READ(10), limited to 32 KiB per packet for both transports.
+pub fun read(send: Packet, ctx: u64, lba: u64, n: u64, buf: u64) u8 {
+    if (lba > 0xffffffff || n > 0x100000000 - lba) { ret 0; }
+    var done: u64 = 0;
+    for (done < n) {
+        var k: u64 = n - done;
+        if (k > 16) { k = 16; }
+        val at: u64 = lba + done;
+        var cdb: [16]u8;
+        cdb[0] = 0x28;
+        cdb[2] = (at >> 24)::u8;
+        cdb[3] = (at >> 16)::u8;
+        cdb[4] = (at >> 8)::u8;
+        cdb[5] = at::u8;
+        cdb[7] = (k >> 8)::u8;
+        cdb[8] = k::u8;
+        if (send(ctx, ?cdb[0], buf + done * BLOCK, k * BLOCK) == 0) { ret 0; }
+        done = done + k;
+    }
+    ret 1;
+}

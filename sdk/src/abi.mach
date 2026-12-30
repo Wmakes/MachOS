@@ -99,6 +99,7 @@ pub val QUEUE_WAKE: u64 = 88;   # (queue)  the next QUEUE_WAIT returns an EV_WAK
 pub val GETSOCKOPT: u64 = 90;   # (fd, SO_*) -> its value
 pub val SOCK_STATUS: u64 = 89;  # (fd, 0)  a connect's outcome: 0, E_INPROGRESS, or why it failed
                                 # (fd, 1)  without reading: 1 data waits, 0 the end, E_AGAIN not yet
+                                # (fd, 2)  TCP bytes queued but not yet acknowledged
 pub val ACCEPT4: u64 = 91; # (fd, *sockaddr_in or 0, SOCK_NONBLOCK | SOCK_CLOEXEC) -> fd
 pub val RECVMSG: u64 = 92; # (fd, buf, len, *RecvMeta) -> copied bytes, with datagram metadata
 pub val SYMLINK: u64 = 93; # (target, length, path, length)
@@ -124,11 +125,14 @@ pub val FTRUNCATE: u64 = 113; # (fd, byte length)
 pub val SOCKETPAIR: u64 = 114; # (SOCK_STREAM/DGRAM with flags, *u64[2]) -> connected local endpoints
 pub val THREAD_SPAWN_ATTR: u64 = 115; # (*u64[9]: entry, stack, arg, TLS, flags, policy, priority, mask, affinity)
 pub val EXEPATH: u64 = 116; # (buf, capacity) -> path length, with NUL stored when capacity permits
-pub val COUNT: u64 = 117;
+pub val READLINK: u64 = 117; # (path, length, buf, capacity) -> target length, excluding NUL
+pub val COUNT: u64 = 118;
 
 pub val QUEUE_ADD: u64 = 1;
 pub val QUEUE_DEL: u64 = 2;
 pub val QUEUE_MOD: u64 = 3;
+pub val QUEUE_WATCH_CHILD: u64 = 4; # pid in place of fd, one EV_READ on exit
+pub val QUEUE_UNWATCH_CHILD: u64 = 5;
 pub val EV_READ:   u64 = 0x01;
 pub val EV_WRITE:  u64 = 0x02;
 pub val EV_ERROR:  u64 = 0x04;  # always reported
@@ -230,6 +234,7 @@ pub val FD_CLOEXEC: u64 = 1;
 
 pub val REBOOT_POWEROFF: u64 = 0;
 pub val REBOOT_RESTART:  u64 = 1;
+pub val REBOOT_UEFI:     u64 = 2; # restart for a UEFI setup request; reject BIOS
 
 # WAIT: pid > 0 that child, ANY_CHILD any of them. the status is POSIX's:
 # exit code << 8 for an exit, the signal number for a kill

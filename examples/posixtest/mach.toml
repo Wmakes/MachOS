@@ -3,7 +3,7 @@
 [project]
 id = "posixtest"
 version = "0.1.0"
-mach = "^8"
+mach = "^8.24.10"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -85,3 +85,9 @@ out = "{project.work}/fatreplace"
 targets = ["machos"]
 link = []
 need = []
+
+[dep.std]
+path = "../../deps/machos-std"
+
+[dep.crypto]
+path = "../../deps/mach-crypto"

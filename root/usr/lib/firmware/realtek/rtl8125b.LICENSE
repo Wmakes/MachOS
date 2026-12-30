@@ -1,0 +1,9 @@
+Firmware data:
+OpenBSD sys/dev/microcode/rge/rgemcode.h revision 1.1 (2026-10-13)
+https://github.com/openbsd/src/blob/master/sys/dev/microcode/rge/rgemcode.h
+
+Copyright (c) 2026 Realtek Semiconductor Corporation
+
+Permission is hereby granted for the distribution of this firmware
+data in hexadecimal or equivalent format, provided this copyright
+notice is accompanying it.

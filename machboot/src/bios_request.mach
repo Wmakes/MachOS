@@ -1,0 +1,167 @@
+# Consume the same one-use request as UEFI, on the installed FAT32 ESP.
+# Only this request file is writable by the BIOS backend. The request is
+# honored only after the directory entry has been successfully deleted.
+use disk: machboot.disk;
+use bd: machboot.bios_disk;
+use request: sdk.bootrequest;
+
+val ESP_TYPE: [16]u8 = [16]u8{0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+                               0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b};
+var part: *disk.Part = nil;
+var reserved: u64 = 0;
+var per_cluster: u64 = 0;
+var fats: u64 = 0;
+var fat_size: u64 = 0;
+var data_start: u64 = 0;
+var clusters: u64 = 0;
+var fsinfo: u64 = 0;
+var buffer: [512]u8;
+
+fun rd(lba: u64) u8 {
+    if (lba >= part.count) { ret 0; }
+    ret disk.read(part.disk, (part.first + lba) * 512, 512, (?buffer[0])::u64);
+}
+
+fun wr(lba: u64) u8 {
+    if (lba >= part.count) { ret 0; }
+    ret bd.write_sector(part.disk.handle, part.first + lba, ?buffer[0]);
+}
+
+fun u16_at(off: u64) u64 { ret (@((?buffer[off])::*u16))::u64; }
+fun u32_at(off: u64) u64 { ret (@((?buffer[off])::*u32))::u64; }
+fun valid(c: u64) u8 { ret (c >= 2 && c < clusters + 2)::u8; }
+fun first_sector(c: u64) u64 { ret data_start + (c - 2) * per_cluster; }
+
+fun next(c: u64) u64 {
+    if (valid(c) == 0 || rd(reserved + c / 128) == 0) { ret 0; }
+    ret u32_at((c % 128) * 4) & 0x0fffffff;
+}
+
+rec Found {
+    sector: u64;
+    offset: u64;
+    cluster: u64;
+    size: u64;
+    attr: u8;
+    short: [11]u8;
+    lfn_sector: u64;
+    lfn_offset: u64;
+}
+
+fun sfn_checksum(name: *u8) u8 {
+    var sum: u8 = 0;
+    var i: u64 = 0;
+    for (i < 11) { sum = ((sum >> 1) | (sum << 7)) + name[i]; i = i + 1; }
+    ret sum;
+}
+
+# All three path components fit in a single VFAT long-name entry. MachOS
+# generates a long name even for MACHNEXT, with a separate short alias.
+fun lfn_matches(off: u64, name: *u8) u8 {
+    if (buffer[off] != 0x41 || buffer[off + 11] != 0x0f || buffer[off + 12] != 0 || u16_at(off + 26) != 0) { ret 0; }
+    val positions: [13]u64 = [13]u64{1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+    var len: u64 = 0;
+    for (len < 8 && name[len] != 32) { len = len + 1; }
+    var i: u64 = 0;
+    for (i < len) {
+        var c: u64 = u16_at(off + positions[i]);
+        if (c >= 97 && c <= 122) { c = c - 32; }
+        if (c != name[i]::u64) { ret 0; }
+        i = i + 1;
+    }
+    ret (u16_at(off + positions[len]) == 0)::u8;
+}
+
+fun find(dir: u64, name: *u8, out: *Found) u8 {
+    var c: u64 = dir;
+    var checked: u64 = 0;
+    var lfn_sector: u64 = 0;
+    var lfn_offset: u64 = 0;
+    var lfn_sum: u8 = 0;
+    for (valid(c) != 0 && checked < clusters) {
+        var s: u64 = 0;
+        for (s < per_cluster) {
+            val lba: u64 = first_sector(c) + s;
+            if (rd(lba) == 0) { ret 0; }
+            var off: u64 = 0;
+            for (off < 512) {
+                val attr: u8 = buffer[off + 11];
+                if (buffer[off] == 0) { ret 0; }
+                if (attr == 0x0f && lfn_matches(off, name) != 0) {
+                    lfn_sector = lba; lfn_offset = off; lfn_sum = buffer[off + 13];
+                } or {
+                    val is_lfn: u8 = (lfn_sector != 0 && lfn_sum == sfn_checksum(?buffer[off]))::u8;
+                    if (buffer[off] != 0xe5 && (attr & 8) == 0 && (is_lfn != 0 || disk.same(?buffer[off], name, 11) != 0)) {
+                        @out = Found{sector: lba, offset: off, cluster: ((u16_at(off + 20) << 16) | u16_at(off + 26)) & 0x0fffffff,
+                                     size: u32_at(off + 28), attr: attr};
+                        var i: u64 = 0;
+                        for (i < 11) { out.short[i] = buffer[off + i]; i = i + 1; }
+                        if (is_lfn != 0) { out.lfn_sector = lfn_sector; out.lfn_offset = lfn_offset; }
+                        ret 1;
+                    }
+                    lfn_sector = 0;
+                }
+                off = off + 32;
+            }
+            s = s + 1;
+        }
+        c = next(c);
+        checked = checked + 1;
+    }
+    ret 0;
+}
+
+pub fun take(root: *disk.Part) u64 {
+    if (root == nil || root.disk.bsize != 512) { ret request.NORMAL; }
+    var i: u64 = 0;
+    for (i < disk.nparts) {
+        val p: *disk.Part = ?disk.parts[i];
+        if (p.disk == root.disk && disk.same(?p.kind[0], ?ESP_TYPE[0], 16) != 0) { part = p; brk; }
+        i = i + 1;
+    }
+    if (part == nil || rd(0) == 0 || u16_at(11) != 512 || u16_at(17) != 0 || u16_at(22) != 0 || u16_at(510) != 0xaa55) { ret request.NORMAL; }
+    reserved = u16_at(14);
+    per_cluster = buffer[13]::u64;
+    fats = buffer[16]::u64;
+    fat_size = u32_at(36);
+    val total: u64 = u32_at(32);
+    val root_cluster: u64 = u32_at(44);
+    fsinfo = u16_at(48);
+    data_start = reserved + fats * fat_size;
+    # MachOS's ESPs use mirrored FAT32. Refuse other layouts before writing.
+    if (reserved == 0 || per_cluster == 0 || (per_cluster & (per_cluster - 1)) != 0 || fats == 0 || fats > 2 || fat_size == 0 || total > part.count || total <= data_start || (u16_at(40) & 0x80) != 0) { ret request.NORMAL; }
+    clusters = (total - data_start) / per_cluster;
+    if (clusters + 2 > fat_size * 128 || valid(root_cluster) == 0) { ret request.NORMAL; }
+    var e: Found;
+    if (find(root_cluster, "EFI        ", ?e) == 0 || (e.attr & 16) == 0) { ret request.NORMAL; }
+    if (find(e.cluster, "BOOT       ", ?e) == 0 || (e.attr & 16) == 0) { ret request.NORMAL; }
+    if (find(e.cluster, "MACHNEXT   ", ?e) == 0 || (e.attr & 16) != 0 || e.size == 0 || e.size >= 64 || valid(e.cluster) == 0) { ret request.NORMAL; }
+    # A request fits in one cluster. Do not follow or free a malformed chain.
+    if (next(e.cluster) < 0x0ffffff8 || rd(first_sector(e.cluster)) == 0) { ret request.NORMAL; }
+    val mode: u64 = request.decode(?buffer[0], e.size);
+    if (rd(e.sector) == 0 || disk.same(?buffer[e.offset], ?e.short[0], 11) == 0) { ret request.NORMAL; }
+    buffer[e.offset] = 0xe5;
+    if (e.lfn_sector == e.sector) { buffer[e.lfn_offset] = 0xe5; }
+    if (wr(e.sector) == 0) { ret request.NORMAL; }
+    if (e.lfn_sector != 0 && e.lfn_sector != e.sector && rd(e.lfn_sector) != 0) {
+        buffer[e.lfn_offset] = 0xe5;
+        wr(e.lfn_sector);
+    }
+    # Free the now-unreferenced cluster in all FAT copies. The request is
+    # already consumed if a later housekeeping write fails.
+    i = 0;
+    for (i < fats) {
+        val lba: u64 = reserved + i * fat_size + e.cluster / 128;
+        if (rd(lba) != 0) {
+            val off: u64 = (e.cluster % 128) * 4;
+            @((?buffer[off])::*u32) = (u32_at(off) & 0xf0000000)::u32;
+            wr(lba);
+        }
+        i = i + 1;
+    }
+    if (fsinfo > 0 && fsinfo < reserved && rd(fsinfo) != 0 && u32_at(0) == 0x41615252 && u32_at(484) == 0x61417272) {
+        @((?buffer[488])::*u32) = 0xffffffff;
+        wr(fsinfo);
+    }
+    ret mode;
+}

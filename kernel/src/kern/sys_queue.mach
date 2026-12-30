@@ -1,0 +1,241 @@
+use mqueue: machos.kern.mqueue;
+use queue:  machos.kern.queue;
+use net:    machos.net.net;
+use abi:    sdk.abi;
+use apic:   machos.arch.x86_64.apic;
+use heap:   machos.mm.heap;
+use proc:   machos.kern.proc;
+use file:   machos.fs.file;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.transfer_buffer;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_common.handle;
+use machos.kern.sys_common.install;
+
+# --- readiness queues ------------------------------------------------------------
+
+pub fun queue_of(h: u64) *queue.Queue {
+    val f: *file.Handle = handle(h);
+    if (f == nil || f.kind != file.QUEUE) { ret nil; }
+    ret f.queue::*queue.Queue;
+}
+
+pub fun sys_queue_create() u64 {
+    val q: *queue.Queue = queue.create();
+    if (q == nil) { ret e(abi.E_NOMEM); }
+    val h: *file.Handle = file.open_queue(q::u64);
+    if (h == nil) {
+        heap.free(q::u64);
+        ret e(abi.E_NOMEM);
+    }
+    val idx: u64 = install(h);
+    if (abi.is_err(idx) != 0) { file.close(h); }
+    ret idx;
+}
+
+pub fun sys_queue_ctl(qh: u64, op: u64, fd: u64, want: u64, context: u64) u64 {
+    val q: *queue.Queue = queue_of(qh);
+    if (q == nil) { ret e(abi.E_BADF); }
+    if (op == abi.QUEUE_WATCH_CHILD || op == abi.QUEUE_UNWATCH_CHILD) {
+        ret queue.watch_child(q, op, fd, cur().pid, context);
+    }
+    val f: *file.Handle = handle(fd);
+    if (f == nil && op != abi.QUEUE_DEL) { ret e(abi.E_BADF); }
+    ret queue.control(q, op, fd, f, want, context);
+}
+
+pub fun sys_queue_wait(qh: u64, out: u64, max: u64, ms: u64) u64 {
+    val q: *queue.Queue = queue_of(qh);
+    if (q == nil) { ret e(abi.E_BADF); }
+    if (max == 0 || max > 1024) { ret e(abi.E_INVAL); }
+    if (ok(out, max * $size_of(abi.QueueEvent)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    val bytes: u64 = max * $size_of(abi.QueueEvent)::u64;
+    val buffer: u64 = transfer_buffer(bytes);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    val count: u64 = queue.wait(q, buffer::*abi.QueueEvent, max, ms, ?cur().handles);
+    if (abi.is_err(count) != 0 || count == 0) { ret count; }
+    val used: u64 = count * $size_of(abi.QueueEvent)::u64;
+    if (uaccess.to_user(out, buffer, used) == 0) { ret e(abi.E_FAULT); }
+    ret count;
+}
+
+fun mq_deadline(user: u64) u64 {
+    if (user == 0) { ret 0; }
+    var ts: abi.Timespec;
+    if (uaccess.get[abi.Timespec](user, ?ts) == 0) { ret e(abi.E_FAULT); }
+    val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
+    if (ns >= 1000000000) { ret e(abi.E_INVAL); }
+    if (sec::i64 < 0) { ret 1; }
+    if (sec > (abi.ERR_MIN - 1 - ns) / 1000000000) { ret abi.ERR_MIN - 1; }
+    val absolute: u64 = sec * 1000000000 + ns;
+    if (absolute == 0) { ret 1; }
+    if (abi.is_err(absolute) != 0) { ret abi.ERR_MIN - 1; }
+    ret absolute;
+}
+
+pub fun sys_mq_open(name: u64, length: u64, flags: u64, mode: u64, attrs: u64) u64 {
+    if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
+    var path: [256]u8;
+    if (uaccess.from_user((?path[0])::u64, name, length) == 0) { ret e(abi.E_FAULT); }
+    if ((flags & ~(abi.O_READ | abi.O_WRITE | abi.O_CREATE | abi.O_EXCL | abi.O_NONBLOCK | abi.O_CLOEXEC)) != 0 || (flags & (abi.O_READ | abi.O_WRITE)) == 0) { ret e(abi.E_INVAL); }
+    var opened: u64 = 0; var index: u64 = 0;
+    for (index < abi.MAX_HANDLES) { val f: *file.Handle = handle(index); if (f != nil && f.kind == file.MQUEUE) { opened = opened + 1; } index = index + 1; }
+    if (opened >= 64) { ret e(abi.E_MFILE); }
+    var max: u64 = 10; var size: u64 = 8192;
+    if (attrs != 0 && (flags & abi.O_CREATE) != 0) {
+        var a: [2]u64;
+        if (uaccess.get[[2]u64](attrs, ?a) == 0) { ret e(abi.E_FAULT); }
+        max = a[0]; size = a[1];
+    }
+    var q: *mqueue.Queue = nil;
+    val created: u64 = mqueue.open(?path[0], length, flags, mode, max, size, ?q);
+    if (abi.is_err(created) != 0) { ret created; }
+    val h: *file.Handle = file.open_mqueue(q, flags);
+    if (h == nil) { mqueue.close(q); ret e(abi.E_NOMEM); }
+    val fd: u64 = install(h);
+    if (abi.is_err(fd) != 0) { file.close(h); }
+    or ((flags & abi.O_CLOEXEC) != 0) { cur().fdflags[fd] = abi.FD_CLOEXEC::u8; }
+    ret fd;
+}
+pub fun sys_mq_unlink(name: u64, length: u64) u64 {
+    if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
+    var path: [256]u8;
+    if (uaccess.from_user((?path[0])::u64, name, length) == 0) { ret e(abi.E_FAULT); }
+    ret mqueue.unlink(?path[0], length);
+}
+pub fun sys_mq_io(fd: u64, buf: u64, length: u64, prio: u64, deadline: u64, writing: u8) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+    if ((writing != 0 && (h.flags & abi.O_WRITE) == 0) || (writing == 0 && (h.flags & abi.O_READ) == 0)) { ret e(abi.E_BADF); }
+    if (writing != 0 && length > q.msgsize) { ret e(abi.E_MSGSIZE); }
+    if (writing == 0 && length < q.msgsize) { ret e(abi.E_MSGSIZE); }
+    var size: u64 = length;
+    if (writing == 0) { size = q.msgsize; }
+    if (ok(buf, size, (writing == 0)::u8) == 0) { ret e(abi.E_FAULT); }
+    if (writing == 0 && prio != 0 && ok(prio, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    val until: u64 = mq_deadline(deadline);
+    if (abi.is_err(until) != 0) { ret until; }
+    val buffer: u64 = transfer_buffer(size + 1);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    val nb: u8 = ((h.flags & abi.O_NONBLOCK) != 0)::u8;
+    if (writing != 0) {
+        if (uaccess.from_user(buffer, buf, size) == 0) { ret e(abi.E_FAULT); }
+        ret mqueue.send(q, buffer, length, prio, nb, until);
+    }
+    var priority: u64 = 0;
+    val result: u64 = mqueue.receive(q, buffer, length, ?priority, nb, until);
+    if (abi.is_err(result) != 0) { ret result; }
+    if (ok(buf, result, 1) == 0 || (prio != 0 && ok(prio, 8, 1) == 0)) { ret e(abi.E_FAULT); }
+    if (uaccess.to_user(buf, buffer, result) == 0) { ret e(abi.E_FAULT); }
+    if (prio != 0 && uaccess.write_word(prio, priority) == 0) { ret e(abi.E_FAULT); }
+    ret result;
+}
+pub fun sys_mq_attr(fd: u64, flags: u64, out: u64) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    if (flags != 0xFFFFFFFFFFFFFFFF && (flags & ~abi.O_NONBLOCK) != 0) { ret e(abi.E_INVAL); }
+    if (out != 0) {
+        if (ok(out, 32, 1) == 0) { ret e(abi.E_FAULT); }
+        val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+        var a: [4]u64;
+        a[0] = h.flags & abi.O_NONBLOCK; a[1] = q.maxmsg; a[2] = q.msgsize; a[3] = q.count;
+        if (uaccess.put[[4]u64](out, ?a) == 0) { ret e(abi.E_FAULT); }
+    }
+    if (flags != 0xFFFFFFFFFFFFFFFF) { h.flags = (h.flags & ~abi.O_NONBLOCK) | flags; }
+    ret 0;
+}
+pub fun sys_mq_notify(fd: u64, sig: u64, value: u64, enabled: u64) u64 {
+    val h: *file.Handle = handle(fd);
+    if (h == nil || h.kind != file.MQUEUE) { ret e(abi.E_BADF); }
+    val q: *mqueue.Queue = h.queue::*mqueue.Queue;
+    if (enabled == 4) { # release the notification worker's private duplicate
+        cur().handles[fd] = 0; cur().fdflags[fd] = 0; file.close(h); ret 0;
+    }
+    if (enabled == 0) {
+        var n: *mqueue.Notification = h.offset::*mqueue.Notification;
+        for (n != nil) { mqueue.cancel(q, n, cur().pid); n = n.next; }
+        ret 0;
+    }
+    if (enabled == 3) {
+        var n: *mqueue.Notification = h.offset::*mqueue.Notification;
+        for (n != nil && n.id != sig) { n = n.next; }
+        val result: u64 = mqueue.wait_notification(n);
+        if (abi.is_err(result) != 0 && result != e(abi.E_CANCELED)) { ret result; }
+        var link: **mqueue.Notification = (?h.offset)::**mqueue.Notification;
+        for (@link != nil && @link != n) { link = ?(@link).next; }
+        if (@link != nil) { @link = n.next; heap.free(n::u64); }
+        ret result;
+    }
+    if (enabled != 1 && enabled != 2) { ret e(abi.E_INVAL); }
+    var old_link: **mqueue.Notification = (?h.offset)::**mqueue.Notification;
+    for (@old_link != nil) {
+        val old: *mqueue.Notification = @old_link;
+        if (old.threaded == 0 && old.ready != 0) { @old_link = old.next; heap.free(old::u64); }
+        or { old_link = ?old.next; }
+    }
+    val n: *mqueue.Notification = heap.zalloc($size_of(mqueue.Notification)::u64)::*mqueue.Notification;
+    if (n == nil) { ret e(abi.E_NOMEM); }
+    val result: u64 = mqueue.notify(q, n, sig, value);
+    if (abi.is_err(result) != 0) { heap.free(n::u64); ret result; }
+    n.threaded = (enabled == 2)::u8;
+    n.next = h.offset::*mqueue.Notification; h.offset = n::u64;
+    if (enabled == 2) { ret n.id; }
+    ret 0;
+}
+
+# poll records are three words: signed fd, requested EV bits, returned bits.
+# 0x10 is POLLNVAL, distinct from an I/O error on an existing descriptor.
+pub fun sys_posix_poll(records: u64, count: u64, timeout: u64, mask: u64) u64 {
+    if (count > abi.MAX_HANDLES) { ret e(abi.E_INVAL); }
+    if (count != 0 && ok(records, count * 24, 1) == 0) { ret e(abi.E_FAULT); }
+    var until: u64 = 0;
+    if (timeout != 0) {
+        var ts: abi.Timespec;
+        if (uaccess.get[abi.Timespec](timeout, ?ts) == 0) { ret e(abi.E_FAULT); }
+        if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+        val duration: u64 = ts.sec * apic.HZ + (ts.nsec * apic.HZ + 999999999) / 1000000000;
+        if (duration > 0xFFFFFFFFFFFFFFFF - proc.uptime_ticks()) { ret e(abi.E_INVAL); }
+        until = proc.uptime_ticks() + duration;
+    }
+    val t: *proc.Proc = proc.current_thread();
+    val old_mask: u64 = t.sig_mask;
+    if (mask != 0) {
+        var supplied: u64;
+        if (uaccess.get[u64](mask, ?supplied) == 0) { ret e(abi.E_FAULT); }
+        t.sig_mask = supplied & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+    }
+    var result: u64 = 0;
+    for {
+        if (count != 0 && ok(records, count * 24, 1) == 0) { result = e(abi.E_FAULT); brk; }
+        net.poll();
+        var index: u64 = 0; var ready: u64 = 0;
+        for (index < count) {
+            var entry: [2]u64;
+            val at: u64 = records + index * 24;
+            if (uaccess.get[[2]u64](at, ?entry) == 0) { result = e(abi.E_FAULT); brk; }
+            val fd: u64 = entry[0];
+            var events: u64 = 0;
+            if (fd::i64 >= 0) {
+                val h: *file.Handle = handle(fd);
+                if (h == nil) { events = 0x10; }
+                or { events = queue.readiness(h) & (entry[1] | abi.EV_ERROR | abi.EV_HANGUP); }
+            }
+            if (uaccess.write_word(at + 16, events) == 0) { result = e(abi.E_FAULT); brk; }
+            if (events != 0) { ready = ready + 1; }
+            index = index + 1;
+        }
+        if (abi.is_err(result) != 0) { brk; }
+        if (ready != 0) { result = ready; brk; }
+        if (proc.interrupted(cur()) != 0) { result = e(abi.E_INTR); brk; }
+        if (timeout != 0 && proc.uptime_ticks() >= until) { brk; }
+        proc.sleep_ticks(1);
+    }
+    if (mask != 0) {
+        if (result == e(abi.E_INTR)) { t.sig_restore_mask = old_mask; t.sig_restore_pending = 1; }
+        or { t.sig_mask = old_mask; }
+    }
+    ret result;
+}

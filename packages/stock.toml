@@ -1,5 +1,5 @@
 [package.machos-base]
-version = "0.9.7"
+version = "0.9.8"
 protected = true
 licenses = true
 tools = ["init", "login", "sh", "se", "su", "passwd", "mpm", "wget"]
@@ -32,8 +32,12 @@ tools = ["wiki"]
 tools = ["install"]
 dependencies = ["coreutils", "diskutils", "accounts"]
 
+[package.machos-firmware]
+tools = []
+trees = ["usr/lib/firmware"]
+
 [package.machos-kernel]
-version = "0.9.7"
+version = "0.9.8"
 protected = true
 tools = []
 boot = ["/boot/kernel.elf", "/boot/initrd.tar"]
@@ -42,3 +46,4 @@ boot = ["/boot/kernel.elf", "/boot/initrd.tar"]
 protected = true
 tools = ["machboot"]
 boot = ["/boot/BOOTX64.EFI"]
+trees = ["usr/lib/machboot"]

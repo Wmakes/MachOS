@@ -1,0 +1,301 @@
+# The BIOS interrupt bridge uses a register mailbox in conventional memory.
+# Only boot16/entry.mach changes CPU modes. Firmware buffers must be below 1 MiB.
+use ho: sdk.handoff;
+use image: sdk.biosboot;
+
+pub rec Registers {
+    eax: u32;
+    ebx: u32;
+    ecx: u32;
+    edx: u32;
+    esi: u32;
+    edi: u32;
+    es: u16;
+    pad: u16;
+    flags: u32;
+    interrupt: u8;
+}
+
+pub val regs: *Registers = 0x6000::*Registers;
+pub val drive: *u8 = 0x6040::*u8;
+pub val buffer: u64 = 0x50000;
+
+pub fun call(interrupt: u8) u8 {
+    regs.interrupt = interrupt;
+    val bridge: fun() = 0x8008::fun();
+    bridge();
+    ret ((regs.flags & 1) == 0)::u8;
+}
+
+var raw: [256]ho.Region;
+var boundaries: [512]u64;
+var regions: [256]ho.Region;
+var count: u64 = 0;
+var arena: u64 = 0;
+var used: u64 = 0;
+var limit: u64 = 0;
+var low_given: u8 = 0;
+var low_ok: u8 = 0;
+
+# E820 entries need not arrive sorted and may overlap. Resolve intersections
+# before choosing memory: a reserved range always wins over a usable one.
+fun normalize(n: u64) u8 {
+    var i: u64 = 0;
+    for (i < n) {
+        boundaries[i * 2] = raw[i].base;
+        boundaries[i * 2 + 1] = raw[i].base + raw[i].len;
+        i = i + 1;
+    }
+    i = 1;
+    for (i < n * 2) {
+        var j: u64 = i;
+        val v: u64 = boundaries[i];
+        for (j > 0 && boundaries[j - 1] > v) { boundaries[j] = boundaries[j - 1]; j = j - 1; }
+        boundaries[j] = v;
+        i = i + 1;
+    }
+    i = 0;
+    for (i + 1 < n * 2) {
+        val start: u64 = boundaries[i];
+        val end: u64 = boundaries[i + 1];
+        i = i + 1;
+        if (start == end) { cnt; }
+        var kind: u64 = ho.KIND_USABLE;
+        var present: u8 = 0;
+        var j: u64 = 0;
+        for (j < n) {
+            if (raw[j].base <= start && raw[j].base + raw[j].len >= end) {
+                present = 1;
+                if (raw[j].kind == ho.KIND_RESERVED) { kind = ho.KIND_RESERVED; brk; }
+                if (raw[j].kind == ho.KIND_ACPI) { kind = ho.KIND_ACPI; }
+            }
+            j = j + 1;
+        }
+        if (present == 0) { cnt; }
+        if (count > 0 && regions[count - 1].kind == kind && regions[count - 1].base + regions[count - 1].len == start) {
+            regions[count - 1].len = regions[count - 1].len + end - start;
+        } or {
+            # Leave room for the arena, trampoline and framebuffer splits.
+            if (count >= ho.MAX_REGIONS - 8) { ret 0; }
+            regions[count] = ho.Region{base: start, len: end - start, kind: kind};
+            count = count + 1;
+        }
+    }
+    ret 1;
+}
+
+pub fun init() u8 {
+    var next: u32 = 0;
+    var n: u64 = 0;
+    var calls: u64 = 0;
+    for {
+        if (n >= 256 || calls >= 512) { ret 0; }
+        calls = calls + 1;
+        @regs = Registers{eax: 0xe820, ebx: next, ecx: 24, edx: 0x534d4150, edi: 0x6100};
+        @(0x6114::*u32) = 1;
+        if (call(0x15) == 0) { brk; }
+        if (regs.eax != 0x534d4150 || regs.ecx < 20) { ret 0; }
+        next = regs.ebx;
+        val base: u64 = @(0x6100::*u64);
+        val len: u64 = @(0x6108::*u64);
+        val t: u32 = @(0x6110::*u32);
+        if (len != 0 && base + len > base && (regs.ecx < 24 || (@(0x6114::*u32) & 1) != 0)) {
+            var kind: u64 = ho.KIND_RESERVED;
+            if (t == 1) { kind = ho.KIND_USABLE; }
+            or (t == 3) { kind = ho.KIND_ACPI; }
+            raw[n] = ho.Region{base: base, len: len, kind: kind};
+            n = n + 1;
+        }
+        if (next == 0) { brk; }
+    }
+    if (normalize(n) == 0) { ret 0; }
+    var i: u64 = 0;
+    for (i < count) {
+        val r: ho.Region = regions[i];
+        if (r.kind == ho.KIND_USABLE) {
+            if (r.base <= 0x78000 && r.base + r.len >= 0x7c000) { low_ok = 1; }
+            var start: u64 = (r.base + 4095) & ~4095::u64;
+            if (start < 0x100000) { start = 0x100000; }
+            var end: u64 = (r.base + r.len) & ~4095::u64;
+            if (end > 0x100000000) { end = 0x100000000; }
+            if (end > start && end - start > limit - arena) { arena = start; limit = end; }
+        }
+        i = i + 1;
+    }
+    used = arena;
+    ret (arena != 0)::u8;
+}
+
+pub fun alloc_pages(pages: u64, below: u64) u64 {
+    var at: u64 = 0;
+    if (below != 0) {
+        if (low_given != 0 || low_ok == 0 || pages != 4 || below < 0x7bfff || (@(0x413::*u16))::u64 * 1024 < 0x7c000) { ret 0; }
+        low_given = 1;
+        at = 0x78000;
+    } or {
+        if (pages == 0 || pages > (limit - used) / 4096) { ret 0; }
+        at = used;
+        used = used + pages * 4096;
+    }
+    var i: u64 = 0;
+    for (i < pages * 512) { @((at + i * 8)::*u64) = 0; i = i + 1; }
+    ret at;
+}
+
+pub fun prepare_map() u8 { ret (count != 0)::u8; }
+
+pub fun top(h: *ho.Handoff) u64 {
+    var hi: u64 = 0x100000000;
+    var i: u64 = 0;
+    for (i < count) {
+        val end: u64 = regions[i].base + regions[i].len;
+        if (end > hi) { hi = end; }
+        i = i + 1;
+    }
+    if (h.fb_addr + h.fb_pitch * h.fb_height > hi) { hi = h.fb_addr + h.fb_pitch * h.fb_height; }
+    ret hi;
+}
+
+fun add(h: *ho.Handoff, base: u64, end: u64, kind: u64) {
+    if (end <= base || h.nregions >= ho.MAX_REGIONS) { ret; }
+    val r: *ho.Region = h.regions::*ho.Region;
+    r[h.nregions] = ho.Region{base: base, len: end - base, kind: kind};
+    h.nregions = h.nregions + 1;
+}
+
+pub fun finish(h: *ho.Handoff) u8 {
+    # Keep conventional memory (IVT, EBDA, bootstrap and SMP trampoline)
+    # and every allocated byte of the arena out of the physical allocator.
+    var i: u64 = 0;
+    for (i < count) {
+        val r: ho.Region = regions[i];
+        val end: u64 = r.base + r.len;
+        if (r.kind != ho.KIND_USABLE) { add(h, r.base, end, r.kind); }
+        or {
+            var start: u64 = r.base;
+            if (start < 0x100000) {
+                val low_end: u64 = sel_end(end, 0x100000);
+                if (h.trampoline != 0 && start <= h.trampoline && low_end >= h.trampoline + 16384) {
+                    add(h, start, h.trampoline, ho.KIND_RESERVED);
+                    add(h, h.trampoline, h.trampoline + 16384, ho.KIND_KERNEL);
+                    add(h, h.trampoline + 16384, low_end, ho.KIND_RESERVED);
+                } or { add(h, start, low_end, ho.KIND_RESERVED); }
+                start = 0x100000;
+            }
+            if (start < end && start < used && end > arena) {
+                add(h, start, arena, ho.KIND_USABLE);
+                add(h, arena, used, ho.KIND_KERNEL);
+                start = used;
+            }
+            add(h, start, end, ho.KIND_USABLE);
+        }
+        i = i + 1;
+    }
+    if (h.fb_addr != 0) { add(h, h.fb_addr, h.fb_addr + h.fb_pitch * h.fb_height, ho.KIND_FRAMEBUFFER); }
+    val r: *ho.Region = h.regions::*ho.Region;
+    i = 1;
+    for (i < h.nregions) {
+        var j: u64 = i;
+        for (j > 0 && r[j].base < r[j - 1].base) {
+            val t: ho.Region = r[j]; r[j] = r[j - 1]; r[j - 1] = t; j = j - 1;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun sel_end(a: u64, b: u64) u64 { if (a < b) { ret a; } ret b; }
+
+fun checksum(at: u64, n: u64) u8 {
+    var sum: u8 = 0;
+    var i: u64 = 0;
+    for (i < n) { sum = sum + @((at + i)::*u8); i = i + 1; }
+    ret sum;
+}
+
+fun rsdp(start: u64, end: u64) u64 {
+    var at: u64 = start;
+    for (at + 20 <= end) {
+        if (@(at::*u64) == 0x2052545020445352 && checksum(at, 20) == 0) {
+            if (@((at + 15)::*u8) < 2) { ret at; }
+            val n: u64 = (@((at + 20)::*u32))::u64;
+            if (n >= 36 && n <= end - at && checksum(at, n) == 0) { ret at; }
+        }
+        at = at + 16;
+    }
+    ret 0;
+}
+
+pub fun acpi(h: *ho.Handoff) {
+    val ebda: u64 = (@(0x40e::*u16))::u64 * 16;
+    if (ebda >= 0x80000 && ebda < 0xa0000) { h.rsdp = rsdp(ebda, ebda + 1024); }
+    if (h.rsdp == 0) { h.rsdp = rsdp(0xe0000, 0x100000); }
+}
+
+pub fun entropy(h: *ho.Handoff) { h.entropy_len = 0; }
+
+# VBE 3 reports the linear surface's pitch and channel masks separately.
+fun mode_pitch() u64 {
+    if (@(0x6204::*u16) >= 0x300 && @(0x6432::*u16) != 0) { ret (@(0x6432::*u16))::u64; }
+    ret (@(0x6410::*u16))::u64;
+}
+
+fun mode_masks() u64 {
+    var at: u64 = 0x641f;
+    if (@(0x6204::*u16) >= 0x300 && @(0x6436::*u8) != 0) { at = 0x6436; }
+    if (@(at::*u8) != 8 || @((at + 2)::*u8) != 8 || @((at + 4)::*u8) != 8) { ret 0; }
+    ret at;
+}
+
+pub fun framebuffer(h: *ho.Handoff) {
+    # Scan VBE's advertised modes for a linear 32-bit direct-color surface.
+    @(0x6200::*u32) = 0x32454256;
+    @regs = Registers{eax: 0x4f00, edi: 0x6200};
+    if (call(0x10) == 0 || (regs.eax & 0xffff) != 0x004f) { ret; }
+    val modes: u64 = (@(0x620e::*u16))::u64 + (@(0x6210::*u16))::u64 * 16;
+    var best: u16 = 0xffff;
+    var score: u64 = 0;
+    var i: u64 = 0;
+    for (i < 512) {
+        val mode: u16 = @((modes + i * 2)::*u16);
+        if (mode == 0xffff) { brk; }
+        @regs = Registers{eax: 0x4f01, ecx: mode::u32, edi: 0x6400};
+        if (call(0x10) != 0 && (regs.eax & 0xffff) == 0x4f && (@(0x6400::*u16) & 0x91) == 0x91 && @(0x6419::*u8) == 32 && @(0x641b::*u8) == 6) {
+            val w: u64 = (@(0x6412::*u16))::u64;
+            val ht: u64 = (@(0x6414::*u16))::u64;
+            if (w <= 1280 && ht <= 1024 && w * ht > score && mode_pitch() >= w * 4 && mode_masks() != 0 && @(0x6428::*u32) != 0) { best = mode; score = w * ht; }
+        }
+        i = i + 1;
+    }
+    if (best == 0xffff) { ret; }
+    @regs = Registers{eax: 0x4f01, ecx: best::u32, edi: 0x6400};
+    if (call(0x10) == 0 || (regs.eax & 0xffff) != 0x4f) { ret; }
+    @regs = Registers{eax: 0x4f02, ebx: best::u32 | 0x4000};
+    if (call(0x10) == 0 || (regs.eax & 0xffff) != 0x4f) { ret; }
+    h.fb_addr = (@(0x6428::*u32))::u64;
+    h.fb_width = (@(0x6412::*u16))::u64;
+    h.fb_height = (@(0x6414::*u16))::u64;
+    h.fb_pitch = mode_pitch();
+    h.fb_bpp = 32;
+    val masks: u64 = mode_masks();
+    h.fb_r_shift = (@((masks + 1)::*u8))::u64;
+    h.fb_g_shift = (@((masks + 3)::*u8))::u64;
+    h.fb_b_shift = (@((masks + 5)::*u8))::u64;
+}
+
+pub fun puts(s: *u8) {
+    var i: u64 = 0;
+    for (s[i] != 0) {
+        @regs = Registers{eax: 0xe00 | s[i]::u32, ebx: 7};
+        call(0x10);
+        i = i + 1;
+    }
+}
+
+# The embedded first loader can start a newer compatible Mach payload from
+# /boot. Keeping the bridge fixed lets package upgrades replace a normal file.
+pub fun reload(addr: u64, len: u64) {
+    if (@(0x6041::*u8) != 0 || image.valid(addr::*u8, len) == 0) { ret; }
+    val restart: fun(u64, u64) = 0x8010::fun(u64, u64);
+    restart(addr + image.LOAD, image.entry(addr::*u8));
+}

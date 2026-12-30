@@ -284,6 +284,17 @@ pub fun status(s: *socket.Sock) u64 {
     ret 0;
 }
 
+pub fun unacknowledged(s: *socket.Sock) u64 {
+    val result: u64 = status(s);
+    if (abi.is_err(result) != 0) { ret result; }
+    if (conn(s).state == tcp.LISTEN) { ret e(abi.E_NOTCONN); }
+    ret conn(s).tx_len;
+}
+
+pub fun read_half_closed(s: *socket.Sock) u8 {
+    ret (s.kind == socket.TCP && s.conn != 0 && conn(s).state == tcp.CLOSE_WAIT && conn(s).fin_want == 0)::u8;
+}
+
 # what socket s is ready for (abi.EV_*)
 pub fun readiness(s: *socket.Sock) u64 {
     var ev: u64 = 0;

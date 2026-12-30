@@ -1,0 +1,282 @@
+use tcp:    machos.net.tcp;
+use socket: machos.net.socket;
+use netio:  machos.net.io;
+use net:    machos.net.net;
+use local: machos.kern.local_socket;
+use abi:    sdk.abi;
+use file:   machos.fs.file;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.transfer_buffer;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_common.is_root;
+use machos.kern.sys_common.handle;
+use machos.kern.sys_common.install;
+
+# --- sockets ------------------------------------------------------------------
+
+pub fun sock_of(h: u64) *socket.Sock {
+    val f: *file.Handle = handle(h);
+    if (f == nil || f.kind != file.SOCK) { ret nil; }
+    ret f.sock;
+}
+
+pub fun sys_socket(domain: u64, kind_flags: u64, proto: u64) u64 {
+    if (domain != abi.AF_INET) { ret e(abi.E_NOTSUP); }
+    val kind: u64 = kind_flags & 0xF;
+    var k: u64 = socket.UDP;
+    if (kind == abi.SOCK_STREAM) {
+        if (proto != 0 && proto != abi.IPPROTO_TCP) { ret e(abi.E_NOTSUP); }
+        k = socket.TCP;
+    } or (kind == abi.SOCK_DGRAM) {
+        if (proto == abi.IPPROTO_ICMP) { k = socket.ICMP; }
+        or (proto != 0 && proto != abi.IPPROTO_UDP) { ret e(abi.E_NOTSUP); }
+    } or {
+        ret e(abi.E_NOTSUP);
+    }
+    val s: *socket.Sock = socket.alloc(k);
+    if (s == nil) { ret e(abi.E_NFILE); }
+    s.nonblock = ((kind_flags & abi.SOCK_NONBLOCK) != 0)::u8;
+    val h: *file.Handle = file.open_socket(s);
+    if (h != nil && s.nonblock != 0) { h.flags = h.flags | abi.O_NONBLOCK; }
+    if (h == nil) {
+        socket.release(s);
+        ret e(abi.E_NOMEM);
+    }
+    val idx: u64 = install(h);
+    if (abi.is_err(idx) != 0) { file.close(h); }
+    if (abi.is_err(idx) == 0 && (kind_flags & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[idx] = abi.FD_CLOEXEC::u8; }
+    ret idx;
+}
+
+# a user sockaddr_in at va (len bytes): its ip and port
+fun user_addr(va: u64, len: u64, ip: *u32, port: *u16) u64 {
+    var addr: [16]u8;
+    if (len < 16 || uaccess.get[[16]u8](va, ?addr) == 0) { ret e(abi.E_FAULT); }
+    if (socket.get_addr(?addr[0], ip, port) == 0) { ret e(abi.E_INVAL); }
+    ret 0;
+}
+
+fun put_addr(va: u64, ip: u32, port: u16) u8 {
+    var addr: [16]u8;
+    socket.put_addr(?addr[0], ip, port);
+    ret uaccess.put[[16]u8](va, ?addr);
+}
+
+pub fun sys_bind(h: u64, va: u64, len: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    var ip: u32 = 0;
+    var port: u16 = 0;
+    val r: u64 = user_addr(va, len, ?ip, ?port);
+    if (abi.is_err(r) != 0) { ret r; }
+    if (port == 0) {
+        if (s.kind == socket.TCP) {
+            s.port = netio.tcp_port();
+            if (s.port == 0) { ret e(abi.E_AGAIN); }
+            s.local_ip = ip;
+            ret 0;
+        }
+        val bound: u64 = netio.autobind(s);
+        if (abi.is_err(bound) == 0) { s.local_ip = ip; }
+        ret bound;
+    }
+    if (s.kind != socket.ICMP && port < 1024 && is_root() == 0) { ret e(abi.E_ACCES); }
+    val other: *socket.Sock = socket.find(s.kind, port);
+    if (other != nil && other != s) { ret e(abi.E_ADDRINUSE); }
+    if (s.kind == socket.TCP && tcp.port_busy(port, s.reuse) != 0) { ret e(abi.E_ADDRINUSE); }
+    s.port = port;
+    s.local_ip = ip;
+    ret 0;
+}
+
+pub fun sys_connect(h: u64, va: u64, len: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    var ip: u32 = 0;
+    var port: u16 = 0;
+    val r: u64 = user_addr(va, len, ?ip, ?port);
+    if (abi.is_err(r) != 0) { ret r; }
+    if (s.kind == socket.TCP) { ret netio.tcp_connect(s, ip, port); }
+    val b: u64 = netio.autobind(s);
+    if (abi.is_err(b) != 0) { ret b; }
+    s.peer_ip = ip;
+    s.peer_port = port;
+    s.connected = (ip != 0)::u8;
+    ret 0;
+}
+
+pub fun sys_sendto(h: u64, buf: u64, len: u64, va: u64, alen: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (len > 0 && ok(buf, len, 0) == 0) { ret e(abi.E_FAULT); }
+    var ip: u32 = 0;
+    var port: u16 = 0;
+    if (va != 0) {
+        val r: u64 = user_addr(va, alen, ?ip, ?port);
+        if (abi.is_err(r) != 0) { ret r; }
+    }
+    var size: u64 = len;
+    if (size > 65536) { if (s.kind != socket.TCP) { ret e(abi.E_2BIG); } size = 65536; }
+    val buffer: u64 = transfer_buffer(size);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    if (uaccess.from_user(buffer, buf, size) == 0) { ret e(abi.E_FAULT); }
+    ret netio.send(s, buffer::*u8, size, ip, port);
+}
+
+pub fun sys_recvfrom(h: u64, buf: u64, len: u64, va: u64, alen: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (len > 0 && ok(buf, len, 1) == 0) { ret e(abi.E_FAULT); }
+    if (va != 0 && ok(va, 16, 1) == 0) { ret e(abi.E_FAULT); }
+    if (alen != 0 && ok(alen, 4, 1) == 0) { ret e(abi.E_FAULT); }
+    var ip: u32 = 0;
+    var port: u16 = 0;
+    var size: u64 = len;
+    if (size > 65536) { size = 65536; }
+    val buffer: u64 = transfer_buffer(size);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    val n: u64 = netio.recv(s, buffer::*u8, size, ?ip, ?port);
+    if (abi.is_err(n) != 0) { ret n; }
+    if (ok(buf, n, 1) == 0 || (va != 0 && ok(va, 16, 1) == 0) ||
+        (alen != 0 && ok(alen, 4, 1) == 0)) { ret e(abi.E_FAULT); }
+    if (uaccess.to_user(buf, buffer, n) == 0) { ret e(abi.E_FAULT); }
+    if (va != 0 && put_addr(va, ip, port) == 0) { ret e(abi.E_FAULT); }
+    val addr_len: u32 = 16;
+    if (alen != 0 && uaccess.put[u32](alen, ?addr_len) == 0) { ret e(abi.E_FAULT); }
+    ret n;
+}
+
+# datagram receive metadata stays separate from the original RECVFROM ABI.
+pub fun sys_recvmsg(h: u64, buf: u64, len: u64, metadata: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (s.kind != socket.UDP) { ret e(abi.E_NOTSUP); }
+    if (ok(buf, len, 1) == 0 || ok(metadata, $size_of(abi.RecvMeta)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var ip: u32;
+    var port: u16;
+    var size: u64 = len;
+    if (size > 65536) { size = 65536; }
+    val buffer: u64 = transfer_buffer(size);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    var info: abi.RecvMeta;
+    val count: u64 = netio.recv_message(s, buffer::*u8, size, ?ip, ?port, ?info);
+    if (abi.is_err(count) != 0) { ret count; }
+    if (ok(buf, count, 1) == 0 || ok(metadata, $size_of(abi.RecvMeta)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.to_user(buf, buffer, count) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.put[abi.RecvMeta](metadata, ?info) == 0) { ret e(abi.E_FAULT); }
+    ret count;
+}
+
+pub fun sys_setsockopt(h: u64, opt: u64, v: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (opt == abi.SO_RCVTIMEO) { s.timeout = v; }
+    or (opt == abi.SO_BROADCAST) { s.broadcast = (v != 0)::u8; }
+    or (opt == abi.SO_REUSEADDR) { s.reuse = (v != 0)::u8; }
+    or (opt == abi.SO_KEEPALIVE) { s.keepalive = (v != 0)::u8; }
+    or (opt == abi.TCP_NODELAY) { s.nodelay = (v != 0)::u8; }
+    or (opt == abi.SO_SNDBUF || opt == abi.SO_RCVBUF) { } # fixed at 64 KiB
+    or (opt == abi.SO_LINGER) { s.linger = v; }
+    or { ret e(abi.E_INVAL); }
+    ret 0;
+}
+
+pub fun sys_getsockopt(h: u64, opt: u64) u64 {
+    val local_handle: *file.Handle = handle(h);
+    if (local_handle != nil && local_handle.kind == file.LOCAL_SOCKET) {
+        if (opt == abi.SO_SNDBUF || opt == abi.SO_RCVBUF) { ret local.CAPACITY; }
+        if (opt == abi.SO_ERROR) { ret 0; }
+        ret e(abi.E_NOTSUP);
+    }
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (opt == abi.SO_RCVTIMEO) { ret s.timeout; }
+    if (opt == abi.SO_BROADCAST) { ret s.broadcast::u64; }
+    if (opt == abi.SO_REUSEADDR) { ret s.reuse::u64; }
+    if (opt == abi.SO_KEEPALIVE) { ret s.keepalive::u64; }
+    if (opt == abi.TCP_NODELAY) { ret s.nodelay::u64; }
+    if (opt == abi.SO_SNDBUF || opt == abi.SO_RCVBUF) { ret 65536; }
+    if (opt == abi.SO_LINGER) { ret s.linger; }
+    if (opt == abi.SO_ERROR) {
+        if (s.kind != socket.TCP || s.conn == 0 || s.error_reported != 0) { ret 0; }
+        val status: u64 = netio.status(s);
+        if (status == e(abi.E_INPROGRESS)) { ret 0; }
+        if (abi.is_err(status) != 0) {
+            s.error_reported = 1;
+            ret abi.err_code(status);
+        }
+        ret 0;
+    }
+    ret e(abi.E_INVAL);
+}
+
+pub fun sys_listen(h: u64, backlog: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (s.kind != socket.TCP) { ret e(abi.E_NOTSUP); }
+    ret netio.tcp_listen(s, backlog);
+}
+
+pub fun sys_accept(h: u64, va: u64, flags: u64) u64 {
+    if ((flags & ~(abi.SOCK_NONBLOCK | abi.SOCK_CLOEXEC)) != 0) { ret e(abi.E_INVAL); }
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (s.kind != socket.TCP) { ret e(abi.E_NOTSUP); }
+    if (va != 0 && ok(va, 16, 1) == 0) { ret e(abi.E_FAULT); }
+    var err: u64 = 0;
+    val ns: *socket.Sock = netio.tcp_accept(s, ?err);
+    if (ns == nil) { ret err; }
+    if (va != 0 && put_addr(va, ns.peer_ip, ns.peer_port) == 0) {
+        netio.close(ns);
+        socket.release(ns);
+        ret e(abi.E_FAULT);
+    }
+    ns.nonblock = ((flags & abi.SOCK_NONBLOCK) != 0)::u8;
+    val nh: *file.Handle = file.open_socket(ns);
+    if (nh == nil) {
+        netio.close(ns);
+        socket.release(ns);
+        ret e(abi.E_NOMEM);
+    }
+    if (ns.nonblock != 0) { nh.flags = nh.flags | abi.O_NONBLOCK; }
+    val idx: u64 = install(nh);
+    if (abi.is_err(idx) != 0) {
+        file.close(nh);
+        ret idx;
+    }
+    if ((flags & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[idx] = abi.FD_CLOEXEC::u8; }
+    ret idx;
+}
+
+pub fun sys_shutdown(h: u64, how: u64) u64 {
+    val local_handle: *file.Handle = handle(h);
+    if (local_handle != nil && local_handle.kind == file.LOCAL_SOCKET) { ret local.shutdown(local_handle.local, how); }
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (s.kind != socket.TCP) { ret e(abi.E_NOTSUP); }
+    ret netio.tcp_shutdown(s, how);
+}
+
+pub fun sys_getpeername(h: u64, va: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (s.connected == 0) { ret e(abi.E_NOTCONN); }
+    if (ok(va, 16, 1) == 0) { ret e(abi.E_FAULT); }
+    if (put_addr(va, s.peer_ip, s.peer_port) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+pub fun sys_getsockname(h: u64, va: u64) u64 {
+    val s: *socket.Sock = sock_of(h);
+    if (s == nil) { ret e(abi.E_BADF); }
+    if (ok(va, 16, 1) == 0) { ret e(abi.E_FAULT); }
+    var ip: u32 = s.local_ip;
+    if (s.kind == socket.TCP && s.conn != 0) {
+        val c: *tcp.Conn = s.conn::*tcp.Conn;
+        if (c.state != tcp.LISTEN) { ip = c.lip; }
+    } or (ip == 0 && s.connected != 0) { ip = net.source_for(s.peer_ip); }
+    if (put_addr(va, ip, s.port) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}

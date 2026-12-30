@@ -7,10 +7,9 @@
 #   [ the mask before the handler ][ pad ]
 # the restorer calls SIGRETURN, which puts all of it back
 
-use mmap: machos.kern.mmap;
+use uaccess: machos.kern.uaccess;
 use abi:  sdk.abi;
 use idt:  machos.arch.x86_64.idt;
-use cpu:  machos.arch.x86_64.cpu;
 use vmm:  machos.mm.vmm;
 use mem:  machos.kern.mem;
 use proc: machos.kern.proc;
@@ -41,13 +40,6 @@ fun lowest(bits: u64) u64 {
     ret 0;
 }
 
-fun user_copy(dst: u64, src: u64, n: u64) {
-    val smap: u8 = cpu.has_smap();
-    if (smap != 0) { cpu.stac(); }
-    mem.copy(dst, src, n);
-    if (smap != 0) { cpu.clac(); }
-}
-
 # build the handler's frame; 0 if the user stack cannot take it
 fun enter_handler(p: *proc.Proc, f: *idt.Frame, sig: u64, handler: u64, source: *proc.ThreadSignals) u8 {
     val t: *proc.Proc = proc.current_thread();
@@ -57,21 +49,19 @@ fun enter_handler(p: *proc.Proc, f: *idt.Frame, sig: u64, handler: u64, source: 
     if ((flags & 0x08000000) != 0 && t.sig_alt_size != 0 && was_alt == 0) { top = t.sig_alt_address + t.sig_alt_size; }
     if (top < TOTAL + RED_ZONE + 64) { ret 0; }
     val base: u64 = (top - RED_ZONE - TOTAL) & ~15::u64;
-    mmap.touch(p, base - 8, TOTAL + 8, 1);
-    if (vmm.user_ok(p.pml4, base - 8, TOTAL + 8, 1) == 0) { ret 0; }
+    if (uaccess.check(base - 8, TOTAL + 8, 1) == 0) { ret 0; }
     val ret_addr: u64 = p.restorer;
     var mask: u64 = t.sig_mask;
     if (t.sig_restore_pending != 0) { mask = t.sig_restore_mask; t.sig_restore_pending = 0; }
-    user_copy(base, f::u64 - idt.FPU_AREA, idt.FPU_AREA);
-    user_copy(base + idt.FPU_AREA, f::u64, FRAME);
-    user_copy(base + idt.FPU_AREA + FRAME, (?mask)::u64, 8);
-    user_copy(base - 8, (?ret_addr)::u64, 8);
+    if (uaccess.to_user(base, f::u64 - idt.FPU_AREA, idt.FPU_AREA + FRAME) == 0 ||
+        uaccess.put[u64](base + idt.FPU_AREA + FRAME, ?mask) == 0 ||
+        uaccess.put[u64](base - 8, ?ret_addr) == 0) { ret 0; }
     var information: [8]u64;
     information[0] = handler; information[1] = flags;
     information[2] = source.sig_sender[sig]; information[3] = source.sig_uid[sig];
     information[4] = source.sig_value[sig]; information[5] = source.sig_code[sig];
     information[6] = base + idt.FPU_AREA; information[7] = was_alt::u64;
-    user_copy(base + 704, (?information[0])::u64, 64);
+    if (uaccess.put[[8]u64](base + 704, ?information) == 0) { ret 0; }
     t.sig_mask = t.sig_mask | p.sig_hmask[sig];
     if ((flags & 0x40000000) == 0) { t.sig_mask = t.sig_mask | abi.sigbit(sig); }
     if ((flags & 0x08000000) != 0 && t.sig_alt_size != 0) { t.sig_alt_onstack = 1; }
@@ -141,16 +131,17 @@ pub fun fault(sig: u64) {
 
 # SIGRETURN: put back what enter_handler saved; returns the saved rax
 pub fun sigreturn(f: *idt.Frame) u64 {
-    val p: *proc.Proc = proc.current();
     val base: u64 = f.rsp;
-    if (vmm.user_ok(p.pml4, base, TOTAL, 0) == 0) { exit.killed_by(abi.SIGSEGV); }
+    if (uaccess.check(base, TOTAL, 0) == 0) { exit.killed_by(abi.SIGSEGV); }
     var saved: idt.Frame;
     var mask: u64 = 0;
     var mxcsr_mask: u32 = @((f::u64 - idt.FPU_AREA + 28)::*u32);
     if (mxcsr_mask == 0) { mxcsr_mask = 0xFFBF; }
-    user_copy(f::u64 - idt.FPU_AREA, base, idt.FPU_AREA);
-    user_copy((?saved)::u64, base + idt.FPU_AREA, FRAME);
-    user_copy((?mask)::u64, base + idt.FPU_AREA + FRAME, 8);
+    var alt: u64 = 0;
+    if (uaccess.from_user(f::u64 - idt.FPU_AREA, base, idt.FPU_AREA) == 0 ||
+        uaccess.get[idt.Frame](base + idt.FPU_AREA, ?saved) == 0 ||
+        uaccess.get[u64](base + idt.FPU_AREA + FRAME, ?mask) == 0 ||
+        uaccess.get[u64](base + 760, ?alt) == 0) { exit.killed_by(abi.SIGSEGV); }
     if (saved.rip >= vmm.USER_END || saved.rsp >= vmm.USER_END) { exit.killed_by(abi.SIGSEGV); }
     # a bad MXCSR would make fxrstor fault in the kernel
     val mxcsr: *u32 = (f::u64 - idt.FPU_AREA + 24)::*u32;
@@ -162,8 +153,6 @@ pub fun sigreturn(f: *idt.Frame) u64 {
     f.ss = ss;
     f.rflags = (saved.rflags & 0xDD5) | 0x202;
     proc.current_thread().sig_mask = mask & ~unblockable();
-    var alt: u64 = 0;
-    user_copy((?alt)::u64, base + 760, 8);
     proc.current_thread().sig_alt_onstack = (alt != 0)::u8;
     ret saved.rax;
 }

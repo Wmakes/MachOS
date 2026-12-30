@@ -115,7 +115,7 @@ then boot it:
 ```sh
 tools/mkimage.sh release --fresh
 tools/put.sh hello /bin/hello out/release/disk.img
-tools/boot.sh out/release/disk.img
+tools/run.sh --boot out/release/disk.img
 ```
 
 Inside MachOS, log in and run `hello`. `tools/put.sh` reads and writes the image

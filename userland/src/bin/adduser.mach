@@ -71,6 +71,7 @@ fun main(argc: u64, argv: **u8) u64 {
     val uid: u64 = users.next_uid_in(?passwd[0]);
     if (uid == abi.NO_ID) { io.emsg("adduser: cannot allocate a user ID\n\0"); ret 1; }
     var password: [128]u8;
+    fin { $zeroize(?password[0], 128); }
     val password_len: u64 = users.new_password(?password[0]);
     if (password_len == abi.NO_ID) { ret 1; }
     var home: [64]u8;

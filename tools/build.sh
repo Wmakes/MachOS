@@ -15,3 +15,4 @@ done
 (cd userland && mach dep pull . >/dev/null && mach build . -t machos -p "$PROFILE")
 mach dep pull machboot >/dev/null
 mach build machboot -t uefi -p release
+tools/machboot-bios.sh

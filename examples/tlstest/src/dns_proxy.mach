@@ -15,10 +15,12 @@ use io_error: std.io.error;
 
 #[symbol("main")]
 fun main() u8 {
-    val local: res[udp.Socket, io_error.Error] = udp.bind_with_flags(
-        ip.endpoint(127, 0, 0, 1, 53), socket.async_flags());
-    val host: res[udp.Socket, io_error.Error] = udp.bind_with_flags(
-        ip.endpoint(0, 0, 0, 0, 0), socket.async_flags());
+    var options: socket.BindOptions = socket.bind_options();
+    options.flags = socket.async_flags();
+    val local: res[udp.Socket, io_error.Error] = udp.bind_with(
+        ip.endpoint(127, 0, 0, 1, 53), options);
+    val host: res[udp.Socket, io_error.Error] = udp.bind_with(
+        ip.endpoint(0, 0, 0, 0, 0), options);
     if (sel local.err) { ret 1; }
     if (sel host.err) { ret 1; }
     var listener: udp.Socket = local.ok;

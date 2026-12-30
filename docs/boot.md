@@ -6,7 +6,7 @@ Machboot starts the default operating system directly. Hold **Space** during sta
 
 Use the arrow keys to select an entry and **Enter** to boot it. Press **e** to edit the selected entry's kernel command line for this boot, **r** to restart, or **p** to power off.
 
-The menu can also offer other operating systems found on EFI partitions. Run `machboot` inside MachOS to list the entries and their numbers.
+In UEFI mode the menu can also offer other operating systems found on EFI partitions. BIOS mode offers MachOS kernel entries. Run `machboot` inside MachOS to list the entries and their numbers.
 
 ## Showing the menu automatically
 
@@ -65,7 +65,7 @@ entry MachOS
 
 Set `menu shown` to show the menu automatically, or `menu hidden` to open it only with Space. Entry numbers start at 1.
 
-Automatic detection of other operating systems is enabled by default. Use `machboot dualboot off` to disable it, or `machboot dualboot on` to enable it again.
+Under UEFI, automatic detection of other operating systems is enabled by default. Use `machboot dualboot off` to disable it, or `machboot dualboot on` to enable it again.
 
 ## One-time reboot options
 
@@ -82,7 +82,7 @@ A special request is consumed before it is used. It does not change the saved de
 
 In rescue mode, the shell uses a RAM filesystem so an installed filesystem can be inspected or repaired while unmounted. Changes to the RAM filesystem disappear after reboot. Run `reboot` to return to the saved boot settings.
 
-UEFI setup requests depend on firmware support. If unsupported, Machboot reports that and continues with the normal boot settings.
+UEFI setup requests depend on firmware support. `reboot --uefi` is rejected while running from BIOS. Rescue and verbose requests use the same FAT32 ESP file in either mode. If unsupported, Machboot reports that and continues with the normal boot settings.
 
 Show the command's help with either:
 
@@ -92,3 +92,15 @@ reboot --help
 ```
 
 Choose only one special target per invocation.
+
+## Installed BIOS loader
+
+Both firmware modes use GPT and the same ext2 root. Partition 3 reserves the
+native BIOS bootstrap, while partition 1 holds the EFI application and one-use
+requests. A BIOS boot loads its stable bootstrap from sector 34 and then checks
+`/usr/lib/machboot/bios.img` on the root filesystem for a compatible, intact
+Mach payload. The `machos-boot` package updates that file through the normal
+system upgrade transaction. If the file is absent or invalid, the embedded
+bootstrap can still boot the kernel. Existing UEFI installations receive the
+payload as a package file, but need the native MBR and reserved BIOS partition
+before they can boot in BIOS mode. A fresh installation creates both paths.

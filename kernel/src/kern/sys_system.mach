@@ -1,0 +1,153 @@
+use abi:    sdk.abi;
+use apic:   machos.arch.x86_64.apic;
+use pmm:    machos.mm.pmm;
+use heap:   machos.mm.heap;
+use mem:    machos.kern.mem;
+use proc:   machos.kern.proc;
+use tty:    machos.kern.tty;
+use vfs:    machos.fs.vfs;
+use file:   machos.fs.file;
+use clock:  machos.kern.clock;
+use version: machos.abi.version;
+use cpu:    machos.arch.x86_64.cpu;
+use fbcon:  machos.dev.fbcon;
+use smp:    machos.arch.x86_64.smp;
+use random: machos.kern.random;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.transfer_buffer;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_common.handle;
+use machos.kern.sys_thread.posix_thread;
+
+pub fun sys_info(out: u64) u64 {
+    if (ok(out, $size_of(abi.Info)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var i: abi.Info;
+    i.mem_total = pmm.total_pages() * 4096;
+    i.mem_free = pmm.free_pages() * 4096;
+    i.heap_used = heap.used();
+    i.uptime_ms = proc.uptime_ticks() * 1000 / apic.HZ;
+    i.procs = proc.count();
+    i.cpus = smp.online();
+    i.screen_w = fbcon.width_of();
+    i.screen_h = fbcon.height_of();
+    cpu.brand(?i.cpu_name[0]);
+    var c: u64 = 0;
+    for (c < 16) {
+        i.cpu_busy[c] = proc.busy_ticks(c);
+        i.cpu_ticks[c] = proc.all_ticks(c);
+        c = c + 1;
+    }
+    if (uaccess.put[abi.Info](out, ?i) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+fun put_str(dst: *u8, s: *u8) {
+    val n: u64 = mem.cstrlen(s);
+    mem.copy(dst::u64, s::u64, n);
+    dst[n] = 0;
+}
+
+pub fun sys_uname(out: u64) u64 {
+    if (ok(out, $size_of(abi.Uname)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var u: abi.Uname;
+    put_str(?u.sysname[0], "MachOS\0");
+    put_str(?u.release[0], version.VERSION);
+    put_str(?u.machine[0], "x86_64\0");
+    if (uaccess.put[abi.Uname](out, ?u) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+# the terminal behind handle `h` (0 = tty1), or an error (E_NOTTY)
+pub fun tty_handle(h: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind != file.NODE || f.node.kind != abi.KIND_DEV || vfs.tty_of(f.node.dev) == 0xFF) { ret e(abi.E_NOTTY); }
+    ret vfs.tty_of(f.node.dev);
+}
+
+pub fun sys_tcgetattr(h: u64, out: u64) u64 {
+    val r: u64 = tty_handle(h);
+    if (abi.is_err(r) != 0) { ret r; }
+    if (ok(out, $size_of(abi.Termios)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var t: abi.Termios;
+    t.lflag = tty.get_lflag(r);
+    t.rows = fbcon.rows_of();
+    t.cols = fbcon.cols_of();
+    if (t.rows == 0 || t.cols == 0) { # serial only: assume the classic size
+        t.rows = 24;
+        t.cols = 80;
+    }
+    if (uaccess.put[abi.Termios](out, ?t) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+pub fun sys_tcsetattr(h: u64, in: u64) u64 {
+    val r: u64 = tty_handle(h);
+    if (abi.is_err(r) != 0) { ret r; }
+    var t: abi.Termios;
+    if (uaccess.get[abi.Termios](in, ?t) == 0) { ret e(abi.E_FAULT); }
+    tty.set_lflag(r, t.lflag);
+    ret 0;
+}
+
+# CLOCK: CLOCK_REALTIME or CLOCK_MONOTONIC, in seconds and nanoseconds
+pub fun sys_clock(id: u64, out: u64, target: u64) u64 {
+    if (ok(out, $size_of(abi.Timespec)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var ns: u64 = 0;
+    if (id == abi.CLOCK_REALTIME) { ns = clock.real_ns(); }
+    or (id == abi.CLOCK_MONOTONIC) { ns = clock.mono_ns(); }
+    or (id == 2 || id == 3) {
+        var owner: *proc.Proc = cur();
+        if (id == 3) { owner = proc.current_thread(); }
+        if (target != 0) { if (id == 2) { owner = proc.find(target); } or { owner = posix_thread(target); } }
+        if (owner == nil || owner.state == proc.FREE || owner.state == proc.ZOMBIE) { ret e(abi.E_SRCH); }
+        val process: *proc.Proc = proc.process_of(owner);
+        if (cur().euid != 0 && cur().euid != process.uid && cur().euid != process.euid) { ret e(abi.E_PERM); }
+        var ticks: u64 = owner.cpu_ticks;
+        if (id == 3) { ticks = owner.thread_cpu_ticks; }
+        ns = ticks * (1000000000 / apic.HZ);
+    }
+    or { ret e(abi.E_INVAL); }
+    var ts: abi.Timespec;
+    ts.sec = ns / 1000000000;
+    ts.nsec = ns % 1000000000;
+    if (uaccess.put[abi.Timespec](out, ?ts) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+# GETRANDOM uses the kernel HMAC-DRBG, seeded from firmware and/or CPU
+# entropy before boot can continue.
+pub fun sys_getrandom(buf: u64, n: u64) u64 {
+    if (n > 0x100000) { ret e(abi.E_INVAL); }
+    if (ok(buf, n, 1) == 0) { ret e(abi.E_FAULT); }
+    if (n == 0) { ret 0; }
+    var capacity: u64 = n;
+    if (capacity > 65536) { capacity = 65536; }
+    val buffer: u64 = transfer_buffer(capacity);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    var at: u64 = 0;
+    for (at < n) {
+        var size: u64 = n - at;
+        if (size > capacity) { size = capacity; }
+        if (random.fill(buffer::*u8, size) == 0) { ret e(abi.E_AGAIN); }
+        if (uaccess.to_user(buf + at, buffer, size) == 0) { ret e(abi.E_FAULT); }
+        at = at + size;
+    }
+    ret n;
+}
+
+pub fun sys_sleep(ms: u64) u64 {
+    val t: u64 = (ms * apic.HZ + 999) / 1000;
+    if (t == 0) {
+        proc.yield();
+        ret 0;
+    }
+    val until: u64 = proc.uptime_ticks() + t;
+    for (proc.uptime_ticks() < until) {
+        if (proc.interrupted(cur()) != 0) { ret e(abi.E_INTR); }
+        proc.sleep_ticks(until - proc.uptime_ticks());
+    }
+    ret 0;
+}

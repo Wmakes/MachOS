@@ -1,0 +1,83 @@
+use abi:    sdk.abi;
+use idt:    machos.arch.x86_64.idt;
+use heap:   machos.mm.heap;
+use proc:   machos.kern.proc;
+use path:   machos.fs.path;
+use vfs:    machos.fs.vfs;
+use file:   machos.fs.file;
+use uaccess: machos.kern.uaccess;
+
+pub fun cur() *proc.Proc { ret proc.current(); }
+
+pub fun transfer_buffer(length: u64) u64 {
+    val storage: u64 = heap.alloc(length);
+    proc.current_thread().io_buffer = storage;
+    ret storage;
+}
+
+pub fun ok(va: u64, n: u64, write: u8) u8 { ret uaccess.check(va, n, write); }
+
+pub fun e(code: u64) u64 { ret abi.err(code); }
+
+# normalize a user path against the cwd into `out` (path.MAX bytes);
+# returns its length or an error
+pub fun user_path(va: u64, n: u64, out: *u8) u64 {
+    if (n == 0) { ret e(abi.E_NOENT); }
+    if (n >= path.MAX) { ret e(abi.E_NAMETOOLONG); }
+    var text: [512]u8;
+    if (uaccess.from_user((?text[0])::u64, va, n) == 0) { ret e(abi.E_FAULT); }
+    var component: u64 = 0;
+    var i: u64 = 0;
+    for (i < n) {
+        if (text[i] == 47) { component = 0; }
+        or {
+            component = component + 1;
+            if (component > abi.NAME_MAX) { ret e(abi.E_NAMETOOLONG); }
+        }
+        i = i + 1;
+    }
+    val p: *proc.Proc = cur();
+    val len: u64 = path.resolve(?p.cwd[0], p.cwd_len, ?text[0], n, out);
+    if (len == 0) { ret e(abi.E_NAMETOOLONG); }
+    ret len;
+}
+
+# the node at a resolved path, or the error why not (E_ACCES when a
+# directory on the way may not be searched)
+pub fun find_node(p: *u8, n: u64, out: **vfs.Node) u64 {
+    val nd: *vfs.Node = vfs.lookup(p, n);
+    if (nd == nil) {
+        if (vfs.was_looped() != 0) { ret e(abi.E_LOOP); }
+        if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+        ret e(abi.E_NOENT);
+    }
+    @out = nd;
+    ret 0;
+}
+
+pub fun is_root() u8 { ret (cur().euid == 0)::u8; }
+
+pub fun handle(h: u64) *file.Handle {
+    if (h >= abi.MAX_HANDLES) { ret nil; }
+    ret cur().handles[h]::*file.Handle;
+}
+
+# put `h` in the lowest free fd at or above `from`
+pub fun install_from(h: *file.Handle, from: u64) u64 {
+    val p: *proc.Proc = cur();
+    var i: u64 = from;
+    for (i < p.nofile_soft) {
+        if (p.handles[i] == 0) {
+            p.handles[i] = h::u64;
+            p.fdflags[i] = 0;
+            ret i;
+        }
+        i = i + 1;
+    }
+    ret e(abi.E_MFILE);
+}
+
+pub fun install(h: *file.Handle) u64 { ret install_from(h, 0); }
+
+# the frame of the system call being served (fork and execve rewrite it)
+pub var frame: *idt.Frame = nil;

@@ -1,0 +1,249 @@
+# BIOS bootstrap and disk/firmware interrupt bridge, linked flat at 0x8000. The
+# Mach payload starts at 0x10000. All real-mode code and data stay below 64 KiB.
+#
+# Fixed layout, used by sdk.biosboot and the payload:
+#   0x8008 BIOS interrupt call     0x8010 payload reload
+#   0x8018 "MACBIO1", 0x8020 payload entry, 0x8024 ABI, 0x8028 image CRC32
+#
+# Scratch words next to the mailbox:
+#   0x6058 resume address   0x6060 saved rsp
+#   0x6068 mxcsr            0x6070 gdt pseudo-descriptor
+#[naked]
+#[noreturn]
+#[symbol("_start")]
+fun bridge() {
+    #[noreturn]
+    asm x86-64 {
+    .code16
+        jmp 1f
+        .byte 0, 0, 0, 0, 0, 0
+    .code64
+        jmp 30f                     # 0x8008
+        .byte 0, 0, 0
+        jmp 20f                     # 0x8010
+        .byte 0, 0, 0
+        .quad 0x314f494243414d      # "MACBIO1" bootstrap ABI
+        .long 0                     # payload entry, patched at build time
+        .long 1
+        .long 0                     # installed image CRC32
+    .code16
+    1:
+        cli
+        cld
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov sp, 0x7b00
+        mov [0x6040], dl
+        mov byte [0x6041], 0
+        mov ax, 0x2401
+        int 0x15
+        in al, 0x92
+        or al, 2
+        and al, 0xfe
+        out 0x92, al
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        # check for long mode before enabling it
+        mov eax, 0x80000000
+        cpuid
+        cmp eax, 0x80000001
+        jb 2f
+        mov eax, 0x80000001
+        cpuid
+        test edx, 0x20000000
+        jz 2f
+        # identity mappings for the first 4 GiB
+        mov edi, 0x71000
+        xor eax, eax
+        mov ecx, 0x1800
+        .byte 0x67                  # address size: use edi/ecx
+        rep stosd
+        mov edi, 0x71000
+        mov dword [edi], 0x72003
+        mov edi, 0x72000
+        mov eax, 0x73003
+        mov cx, 4
+    3:
+        mov [edi], eax
+        add edi, 8
+        add eax, 0x1000
+        loop 3b
+        mov edi, 0x73000
+        mov eax, 0x83
+        mov cx, 2048
+    4:
+        mov [edi], eax
+        add edi, 8
+        add eax, 0x200000
+        loop 4b
+        mov word [0x6070], 39       # gdt limit
+        mov eax, 50f
+        mov [0x6072], eax           # gdt base
+        lgdt [0x6070]
+        mov eax, 10f
+        mov [0x6058], eax
+        mov dword [0x605c], 0
+        jmp 5f
+
+    2:  # no long mode
+        mov ax, 0x0e58
+        int 0x10
+        cli
+        hlt
+        jmp 2b
+
+    5:  # enter long mode, then jump to [0x6058]
+        cli
+        cld
+        mov eax, cr0
+        or eax, 1
+        mov cr0, eax
+        mov eax, cr4
+        or eax, 0x620               # PAE, OSFXSR, OSXMMEXCPT
+        mov cr4, eax
+        mov eax, 0x71000
+        mov cr3, eax
+        mov ecx, 0xc0000080
+        rdmsr
+        or eax, 0x100
+        wrmsr
+        mov eax, cr0
+        and eax, 0xfffffff3
+        or eax, 0x80000003
+        mov cr0, eax
+        jmp 0x08:6f
+    .code64
+    6:
+        mov ax, 0x10
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        jmp qword [0x6058]
+
+    10: # first entry of the embedded payload
+        mov rsp, 0x70000
+        cld
+        fninit
+        mov dword [0x6068], 0x1f80
+        ldmxcsr [0x6068]
+        mov eax, [0x8020]
+        call rax
+    11:
+        cli
+        cld
+        hlt
+        jmp 11b
+
+    # Install a newer Mach payload from the root filesystem. The stable bridge
+    # stays at 0x8000; the padded payload includes zeroed BSS. Restart on a
+    # fresh stack, skipping this reload once.
+    20:
+        cli
+        cld
+        mov rax, rsi
+        mov rsi, rdi
+        mov edi, 0x10000
+        mov ecx, 0x7000             # 0x38000 / 8
+        rep movsq
+        mov byte [0x6041], 1
+        mov rsp, 0x70000
+        call rax
+        jmp 11b
+
+    # SysV call: registers in the mailbox at 0x6000, interrupt number at
+    # 0x6020. All callee-saved registers and the 64-bit stack survive.
+    30:
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        mov [0x6060], rsp
+        push 0x18
+        mov eax, 31f
+        push rax
+        retfq
+    .code16
+    31:
+        mov ax, 0x20
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov eax, cr0
+        and eax, 0x7fffffff
+        mov cr0, eax
+        mov ecx, 0xc0000080
+        rdmsr
+        and eax, 0xfffffeff
+        wrmsr
+        mov eax, cr0
+        and eax, 0xfffffffe
+        mov cr0, eax
+        jmp 0:32f
+    32:
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov sp, 0x7b00
+        mov al, [0x6020]
+        mov bx, 33f
+        mov [bx + 1], al            # patch the interrupt number below
+        mov eax, [0x6000]
+        mov ebx, [0x6004]
+        mov ecx, [0x6008]
+        mov edx, [0x600c]
+        mov esi, [0x6010]
+        mov edi, [0x6014]
+        mov es, [0x6018]
+        sti
+    33:
+        int 0x10
+        cli
+        cld
+        pushf
+        push ds
+        push ax
+        xor ax, ax
+        mov ds, ax
+        pop ax
+        mov [0x6000], eax
+        mov [0x6004], ebx
+        mov [0x6008], ecx
+        mov [0x600c], edx
+        mov [0x6010], esi
+        mov [0x6014], edi
+        mov [0x6018], es
+        pop ax
+        pop ax
+        mov [0x601c], ax
+        xor ax, ax
+        mov es, ax
+        lgdt [0x6070]
+        mov eax, 34f
+        mov [0x6058], eax
+        jmp 5b
+    .code64
+    34:
+        cld
+        mov rsp, [0x6060]
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        ret
+
+    50: # gdt
+        .quad 0
+        .quad 0x00af9a000000ffff    # 64-bit code
+        .quad 0x00cf92000000ffff    # data
+        .quad 0x00009a000000ffff    # 16-bit code
+        .quad 0x000092000000ffff    # 16-bit data
+    }
+}

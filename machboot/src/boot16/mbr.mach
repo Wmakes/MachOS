@@ -1,0 +1,71 @@
+# Load the BIOS payload from the GPT gap, or from an isohybrid ISO. Linked flat
+# at 0x7c00; only the first 440 bytes are used.
+#
+# tools/iso.sh patches these two fields:
+#   offset 3: u32 first LBA of the payload (512-byte blocks)
+#   offset 7: u8  1 when booting from the ISO
+#[naked]
+#[noreturn]
+#[symbol("_start")]
+fun sector() {
+    #[noreturn]
+    asm x86-64 {
+    .code16
+        jmp 1f
+        nop
+        .long 34
+        .byte 0
+    1:
+        cli
+        jmp 0:2f
+    2:
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov sp, 0x7c00
+        sti
+        mov [0x6040], dl
+        mov al, [0x7c07]
+        mov [0x6044], al
+        mov word [0x6042], 512
+        # disk address packet at 0x600: one block to 0x800:0000
+        mov word [0x600], 16
+        mov word [0x604], 0
+        mov word [0x606], 0x800
+        mov eax, [0x7c03]
+        mov [0x608], eax
+        mov dword [0x60c], 0
+        mov cx, 512                 # 256 KiB in 512-byte blocks
+    3:
+        push cx
+        mov byte [0x6046], 3        # retries
+    4:
+        mov word [0x602], 1
+        mov si, 0x600
+        mov dl, [0x6040]
+        mov ah, 0x42
+        int 0x13
+        jnc 5f
+        dec byte [0x6046]
+        jz 6f
+        xor ax, ax
+        mov dl, [0x6040]
+        int 0x13
+        jmp 4b
+    5:
+        add word [0x606], 32
+        inc dword [0x608]
+        pop cx
+        loop 3b
+        mov dl, [0x6040]
+        jmp 0:0x8000
+    6:
+        mov ax, 0x0e45
+        int 0x10
+        cli
+        hlt
+        jmp 6b
+    .code64
+    }
+}

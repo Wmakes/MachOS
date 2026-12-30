@@ -2,7 +2,7 @@
 # line, describe the machine in a Handoff (sdk/src/handoff.mach), build
 # page tables, leave the firmware's boot services and jump to the kernel
 
-use efi:   machboot.efi;
+use fw: machboot.firmware;
 use files: machboot.files;
 use conf:  machboot.conf;
 use ho:    sdk.handoff;
@@ -28,7 +28,7 @@ fun fail(w: *u8) u8 {
 
 fun table(e: *u64) u64 {
     if ((@e & P) == 0) {
-        val t: u64 = efi.alloc_pages(1, 0);
+        val t: u64 = fw.alloc_pages(1, 0);
         if (t == 0) { ret 0; }
         @e = t | P | W;
     }
@@ -98,7 +98,7 @@ fun load_kernel(f: u64, len: u64, h: *ho.Handoff) u8 {
     lo = lo & ~0xFFF::u64;
     hi = (hi + 0xFFF) & ~0xFFF::u64;
     val pages: u64 = (hi - lo) / 4096;
-    val base: u64 = efi.alloc_pages(pages, 0);
+    val base: u64 = fw.alloc_pages(pages, 0);
     if (base == 0) { ret fail("no memory for the kernel\0"); }
     i = 0;
     for (i < phnum) {
@@ -128,150 +128,6 @@ fun load_kernel(f: u64, len: u64, h: *ho.Handoff) u8 {
     ret 1;
 }
 
-# --- the machine ------------------------------------------------------------
-
-fun shift_of(mask: u32) u64 {
-    var s: u64 = 0;
-    for (s < 32 && ((mask >> s::u32) & 1) == 0) { s = s + 1; }
-    ret s;
-}
-
-fun framebuffer(h: *ho.Handoff) {
-    var g: efi.Guid;
-    efi.gop_guid(?g);
-    var gp: u64 = 0;
-    if (efi.failed(efi.bs.locate_protocol(?g, 0, ?gp)) != 0 || gp == 0) { ret; }
-    val gop: *efi.Gop = gp::*efi.Gop;
-    val m: *efi.GopMode = gop.mode;
-    val info: *efi.GopInfo = m.info;
-    if (info.format > 2 || m.fb_base == 0) { ret; }
-    h.fb_addr = m.fb_base;
-    h.fb_width = info.width::u64;
-    h.fb_height = info.height::u64;
-    h.fb_pitch = info.stride::u64 * 4;
-    h.fb_bpp = 32;
-    if (info.format == 0) { h.fb_r_shift = 0; h.fb_g_shift = 8; h.fb_b_shift = 16; }
-    or (info.format == 1) { h.fb_r_shift = 16; h.fb_g_shift = 8; h.fb_b_shift = 0; }
-    or {
-        h.fb_r_shift = shift_of(info.masks[0]);
-        h.fb_g_shift = shift_of(info.masks[1]);
-        h.fb_b_shift = shift_of(info.masks[2]);
-    }
-}
-
-fun acpi(h: *ho.Handoff) {
-    var g2: efi.Guid;
-    var g1: efi.Guid;
-    efi.acpi2_guid(?g2);
-    efi.acpi1_guid(?g1);
-    var i: u64 = 0;
-    for (i < efi.st.n_tables) {
-        val t: *efi.ConfigTable = ?efi.st.tables[i];
-        if (efi.same_guid(?t.guid, ?g2) != 0) {
-            h.rsdp = t.table;
-            ret;
-        }
-        if (efi.same_guid(?t.guid, ?g1) != 0) { h.rsdp = t.table; }
-        i = i + 1;
-    }
-}
-
-# Preserve firmware entropy before ExitBootServices removes the RNG protocol.
-# Failure is not fatal here: the kernel can still use RDSEED or RDRAND.
-fun entropy(h: *ho.Handoff) {
-    h.entropy_len = 0;
-    var g: efi.Guid;
-    efi.rng_guid(?g);
-    var rp: u64 = 0;
-    if (efi.failed(efi.bs.locate_protocol(?g, 0, ?rp)) != 0 || rp == 0) { ret; }
-    val rng: *efi.Rng = rp::*efi.Rng;
-    if (efi.failed(rng.get_rng(rng, nil, 64, ?h.entropy[0])) == 0) { h.entropy_len = 64; }
-}
-
-# --- the memory map ---------------------------------------------------------
-
-var map: u64 = 0;
-var map_cap: u64 = 0;
-var map_size: u64 = 0;
-var map_key: u64 = 0;
-var desc_size: u64 = 0;
-
-fun get_map() u8 {
-    map_size = map_cap;
-    var ver: u32 = 0;
-    ret (efi.failed(efi.bs.get_memory_map(?map_size, map, ?map_key, ?desc_size, ?ver)) == 0)::u8;
-}
-
-fun kind_of(t: u32) u64 {
-    if (t == 7 || t == 3 || t == 4) { ret ho.KIND_USABLE; }
-    if (t == 1) { ret ho.KIND_RECLAIMABLE; }
-    if (t == 2) { ret ho.KIND_KERNEL; }
-    if (t == 9) { ret ho.KIND_ACPI; }
-    ret ho.KIND_RESERVED;
-}
-
-# the highest address of memory (and the framebuffer)
-fun top(h: *ho.Handoff) u64 {
-    var hi: u64 = 0x100000000; # always at least the first 4 GiB
-    var off: u64 = 0;
-    for (off + desc_size <= map_size) {
-        val d: u64 = map + off;
-        val end: u64 = @((d + 8)::*u64) + @((d + 24)::*u64) * 4096;
-        if (end > hi) { hi = end; }
-        off = off + desc_size;
-    }
-    if (h.fb_addr + h.fb_pitch * h.fb_height > hi) { hi = h.fb_addr + h.fb_pitch * h.fb_height; }
-    ret (hi + 0x3FFFFFFF) & ~0x3FFFFFFF::u64;
-}
-
-# the firmware's map into the Handoff's regions: sorted, merged, the
-# framebuffer added. allocates nothing (it runs between the last map and
-# ExitBootServices)
-fun convert(h: *ho.Handoff) {
-    val r: *ho.Region = h.regions::*ho.Region;
-    var n: u64 = 0;
-    var off: u64 = 0;
-    for (off + desc_size <= map_size && n < ho.MAX_REGIONS - 1) {
-        val d: u64 = map + off;
-        r[n].base = @((d + 8)::*u64);
-        r[n].len = @((d + 24)::*u64) * 4096;
-        r[n].kind = kind_of(@(d::*u32));
-        n = n + 1;
-        off = off + desc_size;
-    }
-    if (h.fb_addr != 0) {
-        r[n].base = h.fb_addr;
-        r[n].len = h.fb_pitch * h.fb_height;
-        r[n].kind = ho.KIND_FRAMEBUFFER;
-        n = n + 1;
-    }
-    # by address (insertion sort: the firmware's map is nearly sorted)
-    var i: u64 = 1;
-    for (i < n) {
-        var j: u64 = i;
-        for (j > 0 && r[j].base < r[j - 1].base) {
-            val t: ho.Region = r[j];
-            r[j] = r[j - 1];
-            r[j - 1] = t;
-            j = j - 1;
-        }
-        i = i + 1;
-    }
-    # neighbours of the same kind become one
-    var m: u64 = 0;
-    i = 0;
-    for (i < n) {
-        if (m > 0 && r[m - 1].kind == r[i].kind && r[m - 1].base + r[m - 1].len == r[i].base) {
-            r[m - 1].len = r[m - 1].len + r[i].len;
-        } or {
-            r[m] = r[i];
-            m = m + 1;
-        }
-        i = i + 1;
-    }
-    h.nregions = m;
-}
-
 # --- booting ----------------------------------------------------------------
 
 fun copy_str(dst: u64, s: *u8, n: u64) {
@@ -286,13 +142,14 @@ fun copy_str(dst: u64, s: *u8, n: u64) {
 # boot entry `e`; returns only if that failed (then error() says why)
 pub fun boot(e: *conf.Entry) u8 {
     why = nil;
-    val hp: u64 = efi.alloc_pages(1, 0);
-    pml4 = efi.alloc_pages(1, 0);
+    val hp: u64 = fw.alloc_pages(1, 0);
+    pml4 = fw.alloc_pages(1, 0);
     if (hp == 0 || pml4 == 0) { ret fail("out of memory\0"); }
     val h: *ho.Handoff = hp::*ho.Handoff;
     h.magic = ho.MAGIC;
     h.version = ho.VERSION;
     h.hhdm = ho.HHDM;
+    $if ($mach.build.sys == $mach.sys.freestanding) { h.firmware = ho.FIRMWARE_BIOS; }
     if (request_mode == request.RESCUE || request_mode == request.VERBOSE) {
         h.request_magic = request.MAGIC;
         h.request_mode = request_mode;
@@ -303,6 +160,12 @@ pub fun boot(e: *conf.Entry) u8 {
     var vn: u64 = 0;
     for (ver[vn] != 0 && vn < 20) { vn = vn + 1; }
     copy_str((?h.loader[9])::u64, ver, vn);
+    $if ($mach.build.sys == $mach.sys.freestanding) {
+        if (vn <= 15) {
+            copy_str((?h.loader[9 + vn])::u64, " BIOS", 5);
+            if (@(0x6041::*u8) != 0 && vn <= 12) { copy_str((?h.loader[14 + vn])::u64, " disk", 5); }
+        }
+    }
 
     var kf: u64 = 0;
     var kl: u64 = 0;
@@ -316,7 +179,7 @@ pub fun boot(e: *conf.Entry) u8 {
             h.initrd_len = il;
         }
     }
-    val cl: u64 = efi.alloc_pages(1, 0);
+    val cl: u64 = fw.alloc_pages(1, 0);
     if (cl == 0) { ret fail("out of memory\0"); }
     copy_str(cl, ?e.cmdline[0], e.cmdline_len);
     h.cmdline = cl;
@@ -327,28 +190,17 @@ pub fun boot(e: *conf.Entry) u8 {
             k = k + 1;
         }
     }
-    framebuffer(h);
-    acpi(h);
-    entropy(h);
-    h.trampoline = efi.alloc_pages(4, 0x9F000); # below 640 KiB, for starting cpus
-    h.regions = efi.alloc_pages((ho.MAX_REGIONS * 24 + 4095) / 4096, 0);
+    fw.framebuffer(h);
+    fw.acpi(h);
+    fw.entropy(h);
+    h.trampoline = fw.alloc_pages(4, 0x9F000); # below 640 KiB, for starting cpus
+    h.regions = fw.alloc_pages((ho.MAX_REGIONS * 24 + 4095) / 4096, 0);
     if (h.regions == 0) { ret fail("out of memory\0"); }
 
     # the memory map, once to size the page tables, then for real
-    map_cap = 64 * 4096;
-    map = efi.alloc_pages(64, 0);
-    if (map == 0 || get_map() == 0) { ret fail("cannot read the memory map\0"); }
-    if (map_memory(top(h)) == 0) { ret fail("no memory for page tables\0"); }
-
-    # from here on nothing may allocate: the map must stay as read
-    var tries: u64 = 0;
-    for (tries < 8) {
-        if (get_map() == 0) { ret fail("cannot read the memory map\0"); }
-        convert(h);
-        if (efi.failed(efi.bs.exit_boot_services(efi.image, map_key)) == 0) { brk; }
-        tries = tries + 1;
-    }
-    if (tries == 8) { ret fail("the firmware would not let go\0"); }
+    if (fw.prepare_map() == 0) { ret fail("cannot read the memory map\0"); }
+    if (map_memory(fw.top(h)) == 0) { ret fail("no memory for page tables\0"); }
+    if (fw.finish(h) == 0) { ret fail("cannot finalize the memory map\0"); }
     jump(pml4, hp, kentry);
     ret 0;
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # install DISK: erase DISK and install MachOS on it, e.g. `install /dev/sdb`
 # or `install /dev/nvme0n1`
-#   1. gpt     a new partition table: EFI system + MachOS root
+#   1. gpt     a new partition table: EFI system + MachOS root + BIOS bootstrap
 #   2. mkfat   the EFI partition, with machboot (the boot loader) only: it
 #              reads its settings, the kernel and the initrd from /boot
 #   3. mkext2  the root partition, an empty filesystem

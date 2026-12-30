@@ -2,6 +2,7 @@
 
 use sdk.abi;
 use sdk.sys;
+use bios: sdk.biosboot;
 use std.system.os;
 use std.types.size.usize;
 use io: userland.lib.cli;
@@ -65,6 +66,9 @@ pub fun plan(kernel: *pkg.Package, boot: *pkg.Package, target: *u8) u8 {
     val image:  *pkg.File = file(kernel, "/boot/kernel.elf");
     val rescue: *pkg.File = file(kernel, "/boot/initrd.tar");
     val loader: *pkg.File = file(boot, "/boot/BOOTX64.EFI");
+    val legacy: *pkg.File = file(boot, bios.PATH);
+    if (legacy != nil && bios.valid(legacy.data, legacy.size) == 0) { ret fail("system upgrade contains an invalid BIOS boot artifact"); }
+    if (legacy == nil && fs.exists(bios.PATH) != 0) { ret fail("system upgrade is missing the BIOS boot artifact"); }
     if (image == nil || rescue == nil || loader == nil)                                                                                                                                                                                     { ret fail("system upgrade is missing a boot artifact"); }
     if (image.size < 64 || image.data[0] != 0x7F || image.data[1] != 69 || image.data[2] != 76 || image.data[3] != 70 || loader.size < 512 || loader.data[0] != 77 || loader.data[1] != 90 || rescue.size < 1024 || rescue.size % 512 != 0) { ret fail("system upgrade contains an invalid boot artifact"); }
     ret 1;

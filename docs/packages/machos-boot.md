@@ -1,6 +1,6 @@
 # machos-boot package
 
-The UEFI bootloader and its management command.
+The UEFI and BIOS bootloader and its management command.
 
 ## Commands
 

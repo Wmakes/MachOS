@@ -1,0 +1,32 @@
+# The BIOS installation image: MBR code, padded to a sector, then the
+# stable real-mode bridge and zero-padded freestanding Mach executable.
+# The bridge ABI lets an installed bootstrap reload a newer Mach payload.
+pub val PATH: *u8 = "/usr/lib/machboot/bios.img";
+pub val SIZE: u64 = 512 + 0x40000;
+pub val LOAD: u64 = 512 + 0x8000;
+pub val MAGIC: u64 = 0x314f494243414d;
+pub val ABI: u32 = 1;
+
+pub fun entry(image: *u8) u64 { ret (@((?image[544])::*u32))::u64; }
+
+pub fun valid(image: *u8, len: u64) u8 {
+    if (len != SIZE || @((?image[536])::*u64) != MAGIC || @((?image[548])::*u32) != ABI) { ret 0; }
+    val start: u64 = entry(image);
+    if (start < 0x10000 || start >= 0x48000) { ret 0; }
+    val expected: u32 = @((?image[552])::*u32);
+    var crc: u32 = 0xffffffff;
+    var i: u64 = 0;
+    for (i < len) {
+        var byte: u8 = image[i];
+        if (i >= 552 && i < 556) { byte = 0; }
+        crc = crc ^ byte::u32;
+        var j: u64 = 0;
+        for (j < 8) {
+            if ((crc & 1) != 0) { crc = (crc >> 1) ^ 0xedb88320; }
+            or { crc = crc >> 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret ((crc ^ 0xffffffff) == expected)::u8;
+}

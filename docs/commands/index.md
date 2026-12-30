@@ -46,7 +46,7 @@ Section 1 contains user commands; section 8 contains administration commands. Sh
 | [less](less.md) | 1 | Read text one screen at a time. |
 | [login](login.md) | 1 | Authenticate an account and start its login shell. |
 | [ls](ls.md) | 1 | List paths with optional details, hidden names, sizes and color. |
-| [machboot](machboot.md) | 8 | Manage persistent boot menu settings and the EFI loader. |
+| [machboot](machboot.md) | 8 | Manage persistent boot menu settings and installed MachBoot. |
 | [mkdir](mkdir.md) | 1 | Make directories, optionally creating missing parents. |
 | [mkext2](mkext2.md) | 8 | Create an ext2 filesystem on a partition. |
 | [mkfat](mkfat.md) | 8 | Create a FAT32 filesystem and optionally copy files into it. |

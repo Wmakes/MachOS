@@ -1,0 +1,313 @@
+# Parallel ATA (IDE) controllers, in PCI compatibility or native I/O mode.
+# Polled PIO, with one outstanding command per serialized disk operation.
+# Supports LBA28, LBA48 and ATAPI packet CD/DVD drives.
+
+use cpu: machos.arch.x86_64.cpu;
+use pci: machos.dev.pci;
+use kprint: machos.kern.kprint;
+use atapi: machos.dev.atapi;
+use work: machos.kern.work;
+
+pub val MAX: u64 = 8;
+val SECTOR: u64 = 512;
+val BSY: u8 = 0x80;
+val DRQ: u8 = 8;
+val ERR: u8 = 1;
+val DF: u8 = 0x20;
+
+rec Channel { io: u16; control: u16; }
+
+pub rec Disk {
+    ch: *Channel;
+    slave: u8;
+    lba48: u8;
+    optical: u8;
+    packet_size: u64;
+    sectors: u64; # 512 bytes for ATA, 2048 for ATAPI
+    model: [40]u8;
+}
+
+var channels: [8]Channel;
+var nchannels: u64 = 0;
+var disks: [8]Disk;
+var count: u64 = 0;
+
+fun rd(c: *Channel, reg: u16) u8 { ret cpu.inb(c.io + reg); }
+fun wr(c: *Channel, reg: u16, v: u8) { cpu.outb(c.io + reg, v); }
+
+fun delay(c: *Channel) {
+    var i: u64 = 0;
+    for (i < 4) { cpu.inb(c.control); i = i + 1; }
+}
+
+# Wait for a command phase, with a bounded timeout. Errors are returned
+# immediately once BSY clears. mode 1 expects data; mode 2 expects idle.
+fun poll(c: *Channel, mode: u8) u8 {
+    val start: u64 = cpu.rdtsc();
+    val hz: u64 = cpu.tsc_hz();
+    var spins: u64 = 0;
+    for (spins < 10000000) {
+        val status: u8 = rd(c, 7);
+        if (status == 0 || status == 0xff) { ret 0; }
+        if ((status & BSY) == 0) {
+            if ((status & (ERR | DF)) != 0 || mode == 0) { ret status; }
+            if (mode == 1 && (status & DRQ) != 0) { ret status; }
+            if (mode == 2 && (status & DRQ) == 0) { ret status; }
+        }
+        if (hz != 0 && cpu.rdtsc() - start > hz * 3) { ret 0; }
+        cpu.pause();
+        spins = spins + 1;
+    }
+    ret 0;
+}
+
+fun ready(c: *Channel) u8 { ret poll(c, 0); }
+fun data_ready(c: *Channel) u8 { ret poll(c, 1); }
+fun idle(c: *Channel) u8 { ret poll(c, 2); }
+
+fun select(d: *Disk, flags: u8) {
+    wr(d.ch, 6, 0xa0 | (d.slave << 4) | flags);
+    delay(d.ch);
+}
+
+fun data_read(c: *Channel, buf: u64, bytes: u64) {
+    var i: u64 = 0;
+    for (i < bytes / 2) { @((buf + i * 2)::*u16) = cpu.inw(c.io); i = i + 1; }
+}
+
+fun data_write(c: *Channel, buf: u64, bytes: u64) {
+    var i: u64 = 0;
+    for (i < bytes / 2) { cpu.outw(c.io, @((buf + i * 2)::*u16)); i = i + 1; }
+}
+
+# A PIO packet command consists of a command-out phase followed by zero or
+# more data-in phases. The byte count comes from the device each time.
+fun packet(ctx: u64, cdb: *u8, buf: u64, bytes: u64) u8 {
+    val d: *Disk = ctx::*Disk;
+    val c: *Channel = d.ch;
+    select(d, 0);
+    if (ready(c) == 0) { ret 0; }
+    wr(c, 1, 0); # PIO, no DMA
+    wr(c, 2, 0);
+    wr(c, 3, 0);
+    wr(c, 4, (bytes & 255)::u8);
+    wr(c, 5, (bytes >> 8)::u8);
+    wr(c, 7, 0xa0);
+    delay(c);
+    var status: u8 = data_ready(c);
+    if ((status & (DRQ | ERR | DF)) != DRQ || (rd(c, 2) & 3) != 1) { ret 0; }
+    data_write(c, cdb::u64, d.packet_size);
+    var done: u64 = 0;
+    var phases: u64 = 0;
+    for (phases < 65536) {
+        delay(c);
+        status = ready(c);
+        if (status == 0 || (status & (ERR | DF)) != 0) { ret 0; }
+        if ((status & DRQ) == 0) { ret (done == bytes)::u8; }
+        if ((rd(c, 2) & 3) != 2) { ret 0; }
+        val phase: u64 = rd(c, 4)::u64 | (rd(c, 5)::u64 << 8);
+        if (phase == 0 || phase > bytes - done) { ret 0; }
+        var i: u64 = 0;
+        for (i < phase) {
+            val word: u16 = cpu.inw(c.io);
+            @((buf + done + i)::*u8) = word::u8;
+            if (i + 1 < phase) { @((buf + done + i + 1)::*u8) = (word >> 8)::u8; }
+            i = i + 2;
+        }
+        done = done + phase;
+        phases = phases + 1;
+    }
+    ret 0;
+}
+
+fun identify(d: *Disk) u8 {
+    val c: *Channel = d.ch;
+    select(d, 0);
+    if (ready(c) == 0) { ret 0; }
+    wr(c, 2, 0); wr(c, 3, 0); wr(c, 4, 0); wr(c, 5, 0);
+    wr(c, 7, 0xec); # IDENTIFY DEVICE
+    delay(c);
+    var status: u8 = data_ready(c);
+    if (status == 0) { ret 0; }
+    if ((status & ERR) != 0) {
+        val mid: u8 = rd(c, 4);
+        val high: u8 = rd(c, 5);
+        if (!((mid == 0x14 && high == 0xeb) || (mid == 0x69 && high == 0x96))) { ret 0; }
+        wr(c, 7, 0xa1); # IDENTIFY PACKET DEVICE
+        delay(c);
+        status = data_ready(c);
+        d.optical = 1;
+    }
+    if ((status & (DRQ | ERR | DF)) != DRQ) { ret 0; }
+    var words: [256]u16;
+    data_read(c, (?words[0])::u64, 512);
+    delay(c);
+    if ((idle(c) & (ERR | DF)) != 0) { ret 0; }
+    var i: u64 = 0;
+    for (i < 20) {
+        d.model[i * 2] = (words[27 + i] >> 8)::u8;
+        d.model[i * 2 + 1] = words[27 + i]::u8;
+        i = i + 1;
+    }
+    if (d.optical != 0) {
+        if (((words[0] >> 8) & 31) != 5) { ret 0; } # CD/DVD peripheral
+        d.packet_size = 12;
+        if ((words[0] & 3) == 1) { d.packet_size = 16; }
+        or ((words[0] & 3) != 0) { ret 0; }
+        d.sectors = atapi.capacity(packet, d::u64);
+    } or {
+        if ((words[49] & 0x200) == 0) { ret 0; } # LBA required
+        if ((words[106] & 0xd000) == 0x5000 && (words[117] != 256 || words[118] != 0)) { ret 0; }
+        if ((words[83] & 0xc400) == 0x4400) {
+            d.lba48 = 1;
+            d.sectors = words[100]::u64 | (words[101]::u64 << 16) | (words[102]::u64 << 32) | (words[103]::u64 << 48);
+        }
+        if (d.sectors == 0) {
+            d.lba48 = 0;
+            d.sectors = words[60]::u64 | (words[61]::u64 << 16);
+            if (d.sectors > 0x10000000) { d.sectors = 0x10000000; }
+        }
+    }
+    ret (d.optical != 0 || d.sectors != 0)::u8;
+}
+
+fun add_channel(io: u16, control: u16) {
+    if (io == 0 || control == 0 || nchannels == 8 || count == MAX) { ret; }
+    var i: u64 = 0;
+    for (i < nchannels) { if (channels[i].io == io) { ret; } i = i + 1; }
+    val c: *Channel = ?channels[nchannels];
+    c.io = io; c.control = control;
+    nchannels = nchannels + 1;
+    cpu.outb(control, 2); # nIEN: the driver polls
+    var slave: u8 = 0;
+    for (slave < 2 && count < MAX) {
+        val d: *Disk = ?disks[count];
+        @d = Disk{ch: c, slave: slave};
+        if (identify(d) != 0) {
+            kprint.info("ide\0");
+            if (d.optical != 0) { kprint.puts("ATAPI optical drive\0"); }
+            or { kprint.puts("ATA disk\0"); }
+            kprint.puts(", I/O \0"); kprint.hex(io::u64);
+            if (slave != 0) { kprint.puts(", slave\n\0"); }
+            or { kprint.puts(", master\n\0"); }
+            count = count + 1;
+        }
+        slave = slave + 1;
+    }
+}
+
+fun io_bar(dev: *pci.Device, slot: u8) u16 {
+    val bar: u32 = pci.read32(dev, 0x10 + slot * 4);
+    if ((bar & 1) == 0 || (bar & 0xffff0000) != 0) { ret 0; }
+    ret (bar & 0xfffc)::u16;
+}
+
+pub fun init() u64 {
+    var i: u64 = 0;
+    for (i < pci.device_count()) {
+        val dev: *pci.Device = pci.get(i);
+        if (dev.class == 1 && dev.subclass == 1) {
+            pci.write32(dev, 4, (pci.read32(dev, 4) & 0xffff) | 1); # I/O decoding
+            if ((dev.progif & 1) == 0) { add_channel(0x1f0, 0x3f6); }
+            or {
+                val ctrl: u16 = io_bar(dev, 1);
+                if (ctrl != 0) { add_channel(io_bar(dev, 0), ctrl + 2); }
+            }
+            if ((dev.progif & 4) == 0) { add_channel(0x170, 0x376); }
+            or {
+                val ctrl: u16 = io_bar(dev, 3);
+                if (ctrl != 0) { add_channel(io_bar(dev, 2), ctrl + 2); }
+            }
+        }
+        i = i + 1;
+    }
+    ret count;
+}
+
+pub fun disk(i: u64) *Disk { ret ?disks[i]; }
+
+fun transfer(d: *Disk, lba: u64, n: u64, buf: u64, write: u8) u8 {
+    if (lba > d.sectors || n > d.sectors - lba || d.optical != 0) { ret 0; }
+    var done: u64 = 0;
+    val c: *Channel = d.ch;
+    val unlocked: u8 = work.begin(work.IO);
+    fin { work.end(unlocked); }
+    for (done < n) {
+        var k: u64 = n - done;
+        if (k > 128) { k = 128; }
+        val at: u64 = lba + done;
+        # Use the original 28-bit command on small disks and 48-bit only
+        # where the request requires it. Older ATA devices lack LBA48.
+        val extended: u8 = (at + k > 0x10000000)::u8;
+        if (extended != 0 && d.lba48 == 0) { ret 0; }
+        var flags: u8 = 0x40;
+        if (extended == 0) { flags = flags | ((at >> 24) & 15)::u8; }
+        select(d, flags);
+        if (ready(c) == 0) { ret 0; }
+        if (extended != 0) {
+            wr(c, 2, (k >> 8)::u8); wr(c, 3, (at >> 24)::u8);
+            wr(c, 4, (at >> 32)::u8); wr(c, 5, (at >> 40)::u8);
+        }
+        wr(c, 2, k::u8); wr(c, 3, at::u8); wr(c, 4, (at >> 8)::u8); wr(c, 5, (at >> 16)::u8);
+        var cmd: u8 = 0x20;
+        if (write != 0) { cmd = 0x30; }
+        if (extended != 0) { cmd = cmd + 4; }
+        wr(c, 7, cmd);
+        var j: u64 = 0;
+        for (j < k) {
+            delay(c);
+            if ((data_ready(c) & (DRQ | ERR | DF)) != DRQ) { ret 0; }
+            val addr: u64 = buf + (done + j) * SECTOR;
+            if (write != 0) { data_write(c, addr, SECTOR); }
+            or { data_read(c, addr, SECTOR); }
+            j = j + 1;
+        }
+        delay(c);
+        val status: u8 = idle(c);
+        if (status == 0 || (status & (ERR | DF | DRQ)) != 0) { ret 0; }
+        done = done + k;
+    }
+    ret 1;
+}
+
+pub fun refresh(d: *Disk) u64 {
+    if (d.optical == 0) { ret d.sectors; }
+    val unlocked: u8 = work.begin(work.IO);
+    d.sectors = atapi.capacity(packet, d::u64);
+    work.end(unlocked);
+    ret d.sectors;
+}
+
+pub fun prevent(d: *Disk, lock: u8) u8 {
+    val unlocked: u8 = work.begin(work.IO);
+    val good: u8 = atapi.prevent(packet, d::u64, lock);
+    work.end(unlocked);
+    ret good;
+}
+
+pub fun read(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
+    if (d.optical != 0) {
+        if (lba > d.sectors || n > d.sectors - lba) { ret 0; }
+        val unlocked: u8 = work.begin(work.IO);
+        val good: u8 = atapi.read(packet, d::u64, lba, n, buf);
+        work.end(unlocked);
+        ret good;
+    }
+    ret transfer(d, lba, n, buf, 0);
+}
+
+pub fun write(d: *Disk, lba: u64, n: u64, buf: u64) u8 { ret transfer(d, lba, n, buf, 1); }
+
+pub fun flush(d: *Disk) u8 {
+    if (d.optical != 0) { ret 1; }
+    select(d, 0x40);
+    if (ready(d.ch) == 0) { ret 0; }
+    var cmd: u8 = 0xe7;
+    if (d.lba48 != 0) { cmd = 0xea; }
+    wr(d.ch, 7, cmd);
+    delay(d.ch);
+    val unlocked: u8 = work.begin(work.IO);
+    val status: u8 = idle(d.ch);
+    work.end(unlocked);
+    ret (status != 0 && (status & (ERR | DF | DRQ)) == 0)::u8;
+}

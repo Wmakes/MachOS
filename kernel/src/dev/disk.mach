@@ -4,6 +4,7 @@
 # go: sync_usb() picks up the changes (a disk pulled out stays, `gone`)
 
 use ahci: machos.dev.ahci;
+use ide: machos.dev.ide;
 use nvme: machos.dev.nvme;
 use xhci: machos.dev.xhci;
 use mem:  machos.kern.mem;
@@ -13,6 +14,7 @@ pub val MAX: u64 = 12;
 val AHCI: u64 = 1;
 val NVME: u64 = 2;
 val USB: u64 = 3;
+val IDE: u64 = 4;
 
 pub rec Disk {
     kind:     u64;
@@ -23,11 +25,13 @@ pub rec Disk {
     name:     [16]u8;
     name_len: u64;
     gone:     u8;      # a USB disk that was pulled out
+    optical:  u8;      # read-only CD/DVD, named srX
     usb:      u8;      # it is on USB (removable)
 }
 
 var disks: [12]Disk;
 var count: u64 = 0;
+var optical_count: u64 = 0;
 var letters: u64 = 0;  # sd letters handed out
 
 fun add(kind: u64, idx: u64, sectors: u64, model: *u8) *Disk {
@@ -49,7 +53,15 @@ pub fun init() u64 {
     for (i < na && i < 26) {
         val a: *ahci.Disk = ahci.disk(i);
         val d: *Disk = add(AHCI, i, a.sectors, ?a.model[0]);
-        if (d != nil) { sd_name(d); }
+        if (d != nil) { storage_name(d, a.optical); }
+        i = i + 1;
+    }
+    val ni: u64 = ide.init();
+    i = 0;
+    for (i < ni) {
+        val a: *ide.Disk = ide.disk(i);
+        val d: *Disk = add(IDE, i, a.sectors, ?a.model[0]);
+        if (d != nil) { storage_name(d, a.optical); }
         i = i + 1;
     }
     var first_usb: u64 = 0;
@@ -69,6 +81,23 @@ pub fun init() u64 {
         i = i + 1;
     }
     ret count;
+}
+
+fun storage_name(d: *Disk, optical: u8) {
+    if (optical == 0) { sd_name(d); ret; }
+    d.optical = 1;
+    d.native = 2048;
+    d.sectors = d.sectors * 4;
+    d.name[0] = 115; d.name[1] = 114; # sr
+    if (optical_count >= 10) {
+        d.name[2] = 48 + (optical_count / 10)::u8;
+        d.name[3] = 48 + (optical_count % 10)::u8;
+        d.name_len = 4;
+    } or {
+        d.name[2] = 48 + optical_count::u8;
+        d.name_len = 3;
+    }
+    optical_count = optical_count + 1;
 }
 
 fun sd_name(d: *Disk) {
@@ -112,23 +141,72 @@ pub fun sync_usb(first: *u64) u64 {
 pub fun disk_count() u64 { ret count; }
 pub fun disk(i: u64) *Disk { ret ?disks[i]; }
 
+# Refresh removable optical capacity when opening or mounting the drive.
+pub fun refresh_optical(d: *Disk) u8 {
+    if (d.optical == 0) { ret 1; }
+    var blocks: u64 = 0;
+    if (d.kind == IDE) { blocks = ide.refresh(ide.disk(d.idx)); }
+    or { blocks = ahci.refresh(ahci.disk(d.idx)); }
+    d.sectors = blocks * 4;
+    ret (blocks != 0)::u8;
+}
+
+pub fun prevent_optical(d: *Disk, lock: u8) u8 {
+    if (d.optical == 0) { ret 0; }
+    if (d.kind == IDE) { ret ide.prevent(ide.disk(d.idx), lock); }
+    ret ahci.prevent(ahci.disk(d.idx), lock);
+}
+
+# Optical transports read native 2048-byte blocks. Expose the common
+# 512-byte sector interface, including unaligned raw block-device reads.
+fun read_optical_blocks(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
+    if (d.kind == IDE) { ret ide.read(ide.disk(d.idx), lba, n, buf); }
+    ret ahci.read(ahci.disk(d.idx), lba, n, buf);
+}
+
+fun read_optical(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
+    var done: u64 = 0;
+    var sector: [2048]u8;
+    for (done < n) {
+        val at: u64 = lba + done;
+        val remaining: u64 = n - done;
+        if (at % 4 == 0 && remaining >= 4) {
+            val blocks: u64 = remaining / 4;
+            if (read_optical_blocks(d, at / 4, blocks, buf + done * SECTOR) == 0) { ret 0; }
+            done = done + blocks * 4;
+        } or {
+            if (read_optical_blocks(d, at / 4, 1, (?sector[0])::u64) == 0) { ret 0; }
+            var k: u64 = 4 - at % 4;
+            if (k > remaining) { k = remaining; }
+            mem.copy(buf + done * SECTOR, (?sector[0])::u64 + (at % 4) * SECTOR, k * SECTOR);
+            done = done + k;
+        }
+    }
+    ret 1;
+}
+
 pub fun read(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
-    if (lba + n > d.sectors || d.gone != 0) { ret 0; }
+    if (lba > d.sectors || n > d.sectors - lba || d.gone != 0) { ret 0; }
+    if (d.optical != 0) { ret read_optical(d, lba, n, buf); }
     if (d.kind == AHCI) { ret ahci.read(ahci.disk(d.idx), lba, n, buf); }
+    if (d.kind == IDE) { ret ide.read(ide.disk(d.idx), lba, n, buf); }
     if (d.kind == USB) { ret xhci.stor_read(d.idx, lba, n, buf); }
     ret nvme.read(d.idx, lba, n, buf);
 }
 
 pub fun write(d: *Disk, lba: u64, n: u64, buf: u64) u8 {
-    if (lba + n > d.sectors || d.gone != 0) { ret 0; }
+    if (d.optical != 0 || lba > d.sectors || n > d.sectors - lba || d.gone != 0) { ret 0; }
     if (d.kind == AHCI) { ret ahci.write(ahci.disk(d.idx), lba, n, buf); }
+    if (d.kind == IDE) { ret ide.write(ide.disk(d.idx), lba, n, buf); }
     if (d.kind == USB) { ret xhci.stor_write(d.idx, lba, n, buf); }
     ret nvme.write(d.idx, lba, n, buf);
 }
 
 pub fun flush(d: *Disk) u8 {
     if (d.gone != 0) { ret 0; }
+    if (d.optical != 0) { ret 1; }
     if (d.kind == AHCI) { ret ahci.flush(ahci.disk(d.idx)); }
+    if (d.kind == IDE) { ret ide.flush(ide.disk(d.idx)); }
     if (d.kind == USB) { ret xhci.stor_flush(d.idx); }
     ret nvme.flush(d.idx);
 }

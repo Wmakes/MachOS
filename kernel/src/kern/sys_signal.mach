@@ -1,0 +1,396 @@
+use sysv_shm: machos.kern.sysv_shm;
+use abi:    sdk.abi;
+use apic:   machos.arch.x86_64.apic;
+use vmm:    machos.mm.vmm;
+use mem:    machos.kern.mem;
+use proc:   machos.kern.proc;
+use vfs:    machos.fs.vfs;
+use clock:  machos.kern.clock;
+use mmap:   machos.kern.mmap;
+use fs_lock: machos.kern.fs_lock;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_queue.sys_posix_poll;
+use machos.kern.sys_thread.futex_key;
+use machos.kern.sys_thread.posix_thread;
+
+# root may signal anyone; others, processes of their own (real) user
+fun may_signal(me: *proc.Proc, p: *proc.Proc) u8 {
+    if (me.euid == 0 || me.uid == p.uid || me.euid == p.uid) { ret 1; }
+    ret 0;
+}
+
+# pid > 0: that process, 0: my group, -1: everyone but init and me,
+# -g: group g. signal 0 only checks that the target exists
+pub fun sys_kill(pid: u64, sig: u64) u64 {
+    if (sig >= abi.NSIG) { ret e(abi.E_INVAL); }
+    val me: *proc.Proc = cur();
+    var group: u64 = 0;
+    if (pid == 0) { group = me.group; }
+    or (pid >= 0x8000000000000000) { group = 0 - pid; } # negative: a group (or -1)
+    if (pid != 0 && pid < 0x8000000000000000) {
+        val p: *proc.Proc = proc.find(pid);
+        if (p == nil || p.state == proc.ZOMBIE) { ret e(abi.E_SRCH); }
+        if (p.pid == 1 && sig != 0) { ret e(abi.E_PERM); }
+        if (may_signal(me, p) == 0) { ret e(abi.E_PERM); }
+        if (sig != 0) { proc.send_info(p, sig, me.pid, me.euid, 0, 0); }
+        ret 0;
+    }
+    var found: u64 = 0;
+    var i: u64 = 0;
+    for (i < proc.MAX) {
+        val p: *proc.Proc = proc.slot(i);
+        if (p.state != proc.FREE && p.state != proc.ZOMBIE && p.pid != 1 && p.leader == nil) {
+            if (((group == 1 && p != me) || (group != 1 && p.group == group)) && may_signal(me, p) != 0) {
+                found = found + 1;
+                if (sig != 0) { proc.send_info(p, sig, me.pid, me.euid, 0, 0); }
+            }
+        }
+        i = i + 1;
+    }
+    if (found == 0) { ret e(abi.E_SRCH); }
+    ret 0;
+}
+
+pub fun sys_sigaction(sig: u64, handler: u64, restorer: u64, mask: u64) u64 {
+    if (sig == 0 || sig >= abi.NSIG || sig == abi.SIGKILL || sig == abi.SIGSTOP) { ret e(abi.E_INVAL); }
+    if (handler > 1 && handler >= vmm.USER_END) { ret e(abi.E_FAULT); }
+    val p: *proc.Proc = cur();
+    val old: u64 = p.sig_handler[sig];
+    p.sig_handler[sig] = handler;
+    p.sig_dispatch[sig] = 0; p.sig_flags[sig] = 0;
+    p.sig_hmask[sig] = mask;
+    if (restorer != 0) { p.restorer = restorer; }
+    # ignoring a signal drops it if it waits
+    if (handler == abi.SIG_IGN) { p.process_signals.sig_pending = p.process_signals.sig_pending & ~abi.sigbit(sig); }
+    ret old;
+}
+
+pub fun sys_sigprocmask(how: u64, set: u64) u64 {
+    val p: *proc.Proc = proc.current_thread();
+    val old: u64 = p.sig_mask;
+    if (how == abi.SIG_BLOCK) { p.sig_mask = old | set; }
+    or (how == abi.SIG_UNBLOCK) { p.sig_mask = old & ~set; }
+    or (how == abi.SIG_SETMASK) { p.sig_mask = set; }
+    or { ret e(abi.E_INVAL); }
+    p.sig_mask = p.sig_mask & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+    ret old;
+}
+
+pub fun sys_alarm(seconds: u64) u64 {
+    val p: *proc.Proc = cur();
+    var left: u64 = 0;
+    val now: u64 = proc.uptime_ticks();
+    if (p.alarm_at > now) { left = (p.alarm_at - now + apic.HZ - 1) / apic.HZ; }
+    p.alarm_at = 0;
+    if (seconds > 0) { p.alarm_at = now + seconds * apic.HZ; }
+    ret left;
+}
+
+# Extra signal operations preserve the old SDK signal syscalls and bit layout.
+# POSIX userspace rotates its bit-0=signal-1 representation at this boundary.
+
+pub fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
+    val p: *proc.Proc = cur();
+    val t: *proc.Proc = proc.current_thread();
+    if (op == 16) { ret sys_posix_poll(a, b, c, d); }
+    if (op == 21) { # are any threads still blocked on this futex?
+        if ((a & 3) != 0 || ok(a, 4, 0) == 0) { ret e(abi.E_FAULT); }
+        ret proc.futex_has_waiters(p, futex_key(a))::u64;
+    }
+    if (op == 20) {
+        fs_lock.acquire();
+        vfs.set_cred(p.euid, p.egid);
+        fin { fs_lock.release(); }
+        if (a == 0) { ret sysv_shm.create(b, c, d); }
+        if (a == 1) { ret sysv_shm.attach(b, c, d); }
+        if (a == 2) { ret sysv_shm.detach(b); }
+        if (a == 3) {
+            var data: [13]u64;
+            if (c == 1 || c == 2) {
+                if (ok(d, 104, (c == 2)::u8) == 0) { ret e(abi.E_FAULT); }
+                if (c == 1 && uaccess.get[[13]u64](d, ?data) == 0) { ret e(abi.E_FAULT); }
+            }
+            val result: u64 = sysv_shm.control(b, c, ?data[0]);
+            if (abi.is_err(result) == 0 && c == 2) {
+                if (uaccess.put[[13]u64](d, ?data) == 0) { ret e(abi.E_FAULT); }
+            }
+            ret result;
+        }
+        ret e(abi.E_INVAL);
+    }
+    if (op == 19) {
+        if (ok(a, 260, 1) == 0) { ret e(abi.E_FAULT); }
+        var names: [260]u8;
+        val release: *u8 = $project.version;
+        var count: u64 = 0;
+        for (release[count] != 0 && count < 64) { count = count + 1; }
+        mem.copy((?names[0])::u64, "MachOS"::u64, 6);
+        mem.copy((?names[0])::u64 + 65, release::u64, count);
+        mem.copy((?names[0])::u64 + 130, "Mach kernel"::u64, 11);
+        mem.copy((?names[0])::u64 + 195, "x86_64"::u64, 6);
+        if (uaccess.put[[260]u8](a, ?names) == 0) { ret e(abi.E_FAULT); }
+        ret 0;
+    }
+    if (op == 18) {
+        if (b == 1) { mmap.unlock_all(p); ret 0; }
+        fs_lock.acquire();
+        proc.pause_siblings();
+        val result: u64 = mmap.lock_all(p, a);
+        proc.resume_siblings();
+        fs_lock.release();
+        ret result;
+    }
+    if (op == 17) {
+        if (c > 1) { ret e(abi.E_INVAL); }
+        fs_lock.acquire();
+        proc.pause_siblings();
+        val result: u64 = mmap.lock_range(p, a, b, c::u8, 1);
+        proc.resume_siblings();
+        fs_lock.release();
+        ret result;
+    }
+    if (op == 0) { # atomic sigaction: record = handler, mask, flags, restorer, dispatch
+        if (a == 0 || a >= abi.NSIG || a == abi.SIGKILL || a == abi.SIGSTOP) { ret e(abi.E_INVAL); }
+        var supplied: [5]u64;
+        if (b != 0) {
+            if (uaccess.get[[5]u64](b, ?supplied) == 0) { ret e(abi.E_FAULT); }
+            if (supplied[0] >= vmm.USER_END || supplied[3] >= vmm.USER_END || supplied[4] >= vmm.USER_END) { ret e(abi.E_FAULT); }
+            if ((supplied[2] & ~0xDC000007u64) != 0) { ret e(abi.E_INVAL); }
+        }
+        if (c != 0) {
+            if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+            var old: [5]u64;
+            old[0] = p.sig_handler[a]; old[1] = p.sig_hmask[a]; old[2] = p.sig_flags[a]; old[3] = p.restorer; old[4] = p.sig_dispatch[a];
+            if (uaccess.put[[5]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (b != 0) {
+            p.sig_handler[a] = supplied[0]; p.sig_hmask[a] = supplied[1]; p.sig_flags[a] = supplied[2];
+            p.sig_dispatch[a] = supplied[4]; p.restorer = supplied[3];
+            if (supplied[0] == abi.SIG_IGN) {
+                proc.discard_signal(p, a);
+                var i: u64 = 0;
+                for (i < proc.MAX) { val target: *proc.Proc = proc.slot(i); if (proc.process_of(target) == p) { proc.discard_thread_signal(target, a); } i = i + 1; }
+            }
+        }
+        ret 0;
+    }
+    if (op == 1) { ret p.process_signals.sig_pending | t.thread_signals.sig_pending; }
+    if (op == 2) { # sigtimedwait: a mask, b relative timespec or 0, c output metadata
+        if (c != 0 && ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+        var until: u64 = 0;
+        if (b != 0) {
+            var ts: abi.Timespec;
+            if (uaccess.get[abi.Timespec](b, ?ts) == 0) { ret e(abi.E_FAULT); }
+            if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+            until = proc.uptime_ticks() + ts.sec * apic.HZ + (ts.nsec + 1000000000 / apic.HZ - 1) / (1000000000 / apic.HZ);
+        }
+        for {
+            val pending: u64 = (p.process_signals.sig_pending | t.thread_signals.sig_pending) & a & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+            var sig: u64 = 1;
+            for (sig < abi.NSIG && (pending & abi.sigbit(sig)) == 0) { sig = sig + 1; }
+            if (sig < abi.NSIG) {
+                var source: *proc.ThreadSignals = ?p.process_signals;
+                if ((t.thread_signals.sig_pending & abi.sigbit(sig)) != 0) {
+                    source = ?t.thread_signals;
+                    proc.consume_thread_signal(t, sig);
+                } or { proc.consume_signal(p, sig); }
+                if (c != 0) {
+                    if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
+                    var info: [5]u64;
+                    info[0] = sig; info[1] = source.sig_sender[sig]; info[2] = source.sig_uid[sig]; info[3] = source.sig_value[sig]; info[4] = source.sig_code[sig];
+                    if (uaccess.put[[5]u64](c, ?info) == 0) { ret e(abi.E_FAULT); }
+                }
+                ret sig;
+            }
+            if (b != 0 && proc.uptime_ticks() >= until) { ret e(abi.E_AGAIN); }
+            if (proc.interrupted(p) != 0) { ret e(abi.E_INTR); }
+            if (b == 0) { proc.sleep_on(p::u64); }
+            or { proc.sleep_on_for(p::u64, until - proc.uptime_ticks()); }
+        }
+    }
+    if (op == 3) { # sigsuspend: restore the old mask through the delivered frame
+        val old: u64 = t.sig_mask;
+        t.sig_mask = a & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+        for (proc.interrupted(p) == 0) { proc.sleep_on(p::u64); }
+        t.sig_restore_mask = old; t.sig_restore_pending = 1;
+        ret e(abi.E_INTR);
+    }
+    if (op == 4) { # tgkill
+        val target: *proc.Proc = posix_thread(b);
+        if (target == nil || proc.process_of(target).pid != a) { ret e(abi.E_SRCH); }
+        if (c >= abi.NSIG) { ret e(abi.E_INVAL); }
+        val owner: *proc.Proc = proc.process_of(target);
+        if (may_signal(p, owner) == 0) { ret e(abi.E_PERM); }
+        if (d > 1 || (d == 1 && target != t)) { ret e(abi.E_INVAL); }
+        var code: u64 = 0xFFFFFFFFFFFFFFFA; # SI_TKILL
+        if (d == 1) { code = 0; } # SI_USER for raise()
+        if (c != 0) { proc.send_thread(target, c, code); }
+        ret 0;
+    }
+    if (op == 5) { # sigqueue, including signal zero existence/permission probes
+        if (b >= abi.NSIG) { ret e(abi.E_INVAL); }
+        val target: *proc.Proc = proc.find(a);
+        if (target == nil) { ret e(abi.E_SRCH); }
+        if (may_signal(p, target) == 0) { ret e(abi.E_PERM); }
+        if (b == 0) { ret 0; }
+        ret proc.send_info(target, b, p.pid, p.euid, c, 0xFFFFFFFFFFFFFFFF);
+    }
+    if (op == 6) { # sigaltstack: input/output = address, size, flags
+        var supplied: [3]u64;
+        if (a != 0) {
+            if (uaccess.get[[3]u64](a, ?supplied) == 0) { ret e(abi.E_FAULT); }
+            if (t.sig_alt_onstack != 0) { ret e(abi.E_PERM); }
+            if ((supplied[2] & ~2u64) != 0) { ret e(abi.E_INVAL); }
+            if ((supplied[2] & 2) == 0 && (supplied[1] < 2048 || ok(supplied[0], supplied[1], 1) == 0)) { ret e(abi.E_NOMEM); }
+        }
+        if (b != 0) {
+            if (ok(b, 24, 1) == 0) { ret e(abi.E_FAULT); }
+            var old: [3]u64; old[0] = t.sig_alt_address; old[1] = t.sig_alt_size;
+            old[2] = t.sig_alt_onstack::u64;
+            if (t.sig_alt_size == 0) { old[2] = 2; }
+            if (uaccess.put[[3]u64](b, ?old) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (a != 0 && (supplied[2] & 2) == 0) { t.sig_alt_address = supplied[0]; t.sig_alt_size = supplied[1]; }
+        if (a != 0 && (supplied[2] & 2) != 0) { t.sig_alt_size = 0; }
+        ret 0;
+    }
+    if (op == 7) { # interval timers: input/output interval sec/usec, value sec/usec
+        if (a > 2) { ret e(abi.E_INVAL); }
+        var now: u64 = proc.uptime_ticks();
+        var deadline: u64 = p.alarm_at; var interval: u64 = p.alarm_interval;
+        if (a != 0) {
+            deadline = p.cpu_alarm_at[a - 1]; interval = p.cpu_alarm_interval[a - 1];
+            now = p.user_ticks; if (a == 2) { now = p.cpu_ticks; }
+        }
+        var supplied: [4]u64;
+        if (b != 0) {
+            if (uaccess.get[[4]u64](b, ?supplied) == 0) { ret e(abi.E_FAULT); }
+            if (supplied[1] >= 1000000 || supplied[3] >= 1000000 || supplied[0] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2 || supplied[2] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
+        }
+        if (c != 0) {
+            if (ok(c, 32, 1) == 0) { ret e(abi.E_FAULT); }
+            var left: u64 = 0;
+            if (deadline > now) { left = deadline - now; }
+            var old: [4]u64;
+            old[0] = interval / apic.HZ; old[1] = (interval % apic.HZ) * (1000000 / apic.HZ);
+            old[2] = left / apic.HZ; old[3] = (left % apic.HZ) * (1000000 / apic.HZ);
+            if (uaccess.put[[4]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (b != 0) {
+            interval = supplied[0] * apic.HZ + (supplied[1] * apic.HZ + 999999) / 1000000;
+            val ticks: u64 = supplied[2] * apic.HZ + (supplied[3] * apic.HZ + 999999) / 1000000;
+            if (ticks > 0xFFFFFFFFFFFFFFFF - now) { ret e(abi.E_INVAL); }
+            deadline = 0;
+            if (ticks != 0) { deadline = now + ticks; }
+            if (a == 0) { p.alarm_at = deadline; p.alarm_interval = interval; }
+            or { p.cpu_alarm_at[a - 1] = deadline; p.cpu_alarm_interval[a - 1] = interval; }
+        }
+        ret 0;
+    }
+    if (op == 8) { # effective credentials without changing real ids
+        if (b > 0xFFFFFFFF || a > 1) { ret e(abi.E_INVAL); }
+        if (a == 0) {
+            if (p.euid != 0 && b != p.uid && b != p.euid) { ret e(abi.E_PERM); }
+            p.euid = b;
+        } or {
+            if (p.euid != 0 && b != p.gid && b != p.egid) { ret e(abi.E_PERM); }
+            p.egid = b;
+        }
+        ret 0;
+    }
+    if (op == 9) { # asynchronous I/O/timer notification, only to the caller
+        if (a == 0 || a >= abi.NSIG || (c != 0xFFFFFFFFFFFFFFFC && c != 0xFFFFFFFFFFFFFFFE)) { ret e(abi.E_INVAL); }
+        ret proc.send_info(p, a, p.pid, p.euid, b, c);
+    }
+    if (op == 10) { # clock_settime
+        if (a != abi.CLOCK_REALTIME) { ret e(abi.E_INVAL); }
+        if (p.euid != 0) { ret e(abi.E_PERM); }
+        var ts: abi.Timespec;
+        if (uaccess.get[abi.Timespec](b, ?ts) == 0) { ret e(abi.E_FAULT); }
+        val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
+        if (sec::i64 < 0 || ns >= 1000000000 || sec > (0xFFFFFFFFFFFFFFFF - ns) / 1000000000) { ret e(abi.E_INVAL); }
+        clock.set_ns(sec * 1000000000 + ns);
+        ret 0;
+    }
+    if (op == 11) { # clock_nanosleep, including realtime absolute deadlines
+        if (a > 1 || b > 1) { ret e(abi.E_INVAL); }
+        if (ok(c, 16, 0) == 0 || (d != 0 && ok(d, 16, 1) == 0)) { ret e(abi.E_FAULT); }
+        var supplied: abi.Timespec;
+        if (uaccess.get[abi.Timespec](c, ?supplied) == 0) { ret e(abi.E_FAULT); }
+        if (supplied.sec::i64 < 0 || supplied.nsec >= 1000000000 || supplied.sec > (0xFFFFFFFFFFFFFFFF - supplied.nsec) / 1000000000) { ret e(abi.E_INVAL); }
+        var deadline: u64 = supplied.sec * 1000000000 + supplied.nsec;
+        if (b == 0) {
+            val now: u64 = clock.mono_ns();
+            if (deadline > 0xFFFFFFFFFFFFFFFF - now) { ret e(abi.E_INVAL); }
+            deadline = deadline + now;
+        }
+        for {
+            # Job-control stops pause the process without interrupting sleep.
+            # Keep the original deadline, so elapsed stopped time still counts.
+            val ready: u64 = (p.process_signals.sig_pending | t.thread_signals.sig_pending) & (~t.sig_mask | abi.sigbit(abi.SIGSTOP) | abi.sigbit(abi.SIGKILL));
+            if ((ready & abi.sigbit(abi.SIGKILL)) == 0) {
+                var stop: u64 = abi.SIGSTOP;
+                for (stop <= 22) {
+                    if ((ready & abi.sigbit(stop)) != 0 && (stop == abi.SIGSTOP || p.sig_handler[stop] == abi.SIG_DFL)) {
+                        if ((t.thread_signals.sig_pending & abi.sigbit(stop)) != 0) { proc.consume_thread_signal(t, stop); }
+                        or { proc.consume_signal(p, stop); }
+                        proc.stop_self(stop); brk;
+                    }
+                    stop = stop + 1;
+                }
+            }
+            var now: u64 = clock.mono_ns();
+            if (a == abi.CLOCK_REALTIME && b != 0) { now = clock.real_ns(); }
+            if (now >= deadline) { ret 0; }
+            val remaining: u64 = deadline - now;
+            if (proc.interrupted(p) != 0) {
+                if (b == 0 && d != 0) {
+                    if (ok(d, 16, 1) == 0) { ret e(abi.E_FAULT); }
+                    var left: abi.Timespec;
+                    left.sec = remaining / 1000000000; left.nsec = remaining % 1000000000;
+                    if (uaccess.put[abi.Timespec](d, ?left) == 0) { ret e(abi.E_FAULT); }
+                }
+                ret e(abi.E_INTR);
+            }
+            proc.sleep_on_for(clock.wait_channel(), remaining / (1000000000 / apic.HZ) + 1);
+        }
+    }
+    if (op == 12) { # times(): measured process and reaped-child CPU ticks
+        if (ok(a, 32, 1) == 0) { ret e(abi.E_FAULT); }
+        var output: [4]u64;
+        output[0] = p.user_ticks; output[1] = p.system_ticks;
+        output[2] = p.child_user_ticks; output[3] = p.child_system_ticks;
+        if (uaccess.put[[4]u64](a, ?output) == 0) { ret e(abi.E_FAULT); }
+        ret proc.uptime_ticks();
+    }
+    if (op == 13) { ret mmap.sync(p, a, b, c); }
+    if (op == 14) { # RLIMIT_NOFILE: [soft, hard], bounded by the fd table
+        if (a > 3) { ret e(abi.E_INVAL); }
+        var old_soft: u64 = p.nofile_soft; var old_hard: u64 = p.nofile_hard;
+        if (a == 1) { old_soft = p.virtual_soft; old_hard = p.virtual_hard; }
+        if (a == 2) { old_soft = p.memlock_soft; old_hard = p.memlock_hard; }
+        if (a == 3) { old_soft = p.data_soft; old_hard = p.data_hard; }
+        var limits: [2]u64;
+        if (b != 0) {
+            if (uaccess.get[[2]u64](b, ?limits) == 0) { ret e(abi.E_FAULT); }
+            if (limits[0] > limits[1]) { ret e(abi.E_INVAL); }
+            if ((a == 0 && limits[1] > abi.MAX_HANDLES) || (limits[1] > old_hard && p.euid != 0)) { ret e(abi.E_PERM); }
+        }
+        if (c != 0) {
+            if (ok(c, 16, 1) == 0) { ret e(abi.E_FAULT); }
+            var old: [2]u64; old[0] = old_soft; old[1] = old_hard;
+            if (uaccess.put[[2]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (b != 0) {
+            if (a == 0) { p.nofile_soft = limits[0]; p.nofile_hard = limits[1]; }
+            or (a == 1) { p.virtual_soft = limits[0]; p.virtual_hard = limits[1]; }
+            or (a == 2) { p.memlock_soft = limits[0]; p.memlock_hard = limits[1]; }
+            or { p.data_soft = limits[0]; p.data_hard = limits[1]; }
+        }
+        ret 0;
+    }
+    ret e(abi.E_INVAL);
+}

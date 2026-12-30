@@ -1,12 +1,14 @@
 # gpt DISK: replace DISK's partition table (e.g. /dev/sdb) with the MachOS layout
 #   1  EFI system partition, 64 MiB (FAT32, for the firmware and machboot)
 #   2  MachOS root, the rest of the disk up to 32 GiB (ext2)
+#   3  MachBoot BIOS bootstrap, in the space before partition 1
 # writes a protective MBR, the primary GPT, and the backup GPT at the end
 
 use abi: sdk.abi;
 use sys: sdk.sys;
 use io:  sdk.io;
 use bd:  sdk.blkdev;
+use bios: sdk.biosboot;
 use rt:  sdk.rt;
 
 val ESP_START:   u64 = 2048;
@@ -15,6 +17,9 @@ val ROOT_MAX:    u64 = 67108864;    # 32 GiB in sectors
 val ROOT_MIN:    u64 = 65536;       # 32 MiB
 val ENTRIES:     u64 = 128;
 val ENTRY_SIZE:  u64 = 128;
+
+val BIOS_TYPE: [16]u8 = [16]u8{0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6f, 0x6e, 0x74, 0x4e, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49};
+var bootstrap: [bios.SIZE]u8;
 
 var table: [16384]u8; # ENTRIES * ENTRY_SIZE
 
@@ -114,6 +119,14 @@ fun main(argc: u64, argv: **u8) u64 {
         ret 1;
     }
     if (check != 0) { ret 0; }
+    val image: *u8 = bios.PATH;
+    var image_st: abi.Stat;
+    val image_fd: u64 = sys.open(image, io.len(image), abi.O_READ);
+    if (abi.is_err(image_fd) != 0) { io.emsg("gpt: cannot open MachBoot BIOS image\n"); ret 1; }
+    val valid: u8 = (abi.is_err(sys.stat(image, io.len(image), ?image_st)) == 0 && image_st.size == bios.SIZE &&
+        bd.pread(image_fd, 0, ?bootstrap[0], bios.SIZE) != 0 && bios.valid(?bootstrap[0], bios.SIZE) != 0)::u8;
+    sys.close(image_fd);
+    if (valid == 0) { io.emsg("gpt: invalid MachBoot BIOS image\n"); ret 1; }
     var root_count: u64 = (last_usable + 1 - root_start) / 2048 * 2048;
     if (root_count > ROOT_MAX) { root_count = ROOT_MAX; }
     val h: u64 = bd.open_disk("gpt\0", target, 1);
@@ -122,6 +135,7 @@ fun main(argc: u64, argv: **u8) u64 {
     bd.clear(?table[0], 16384);
     entry(0, ?bd.ESP_TYPE[0], ESP_START, ESP_START + ESP_SECTORS - 1, "EFI system\0");
     entry(1, ?bd.ROOT_TYPE[0], root_start, root_start + root_count - 1, "MachOS root\0");
+    entry(2, ?BIOS_TYPE[0], 34, 2047, "MachBoot BIOS\0");
     val crc: u64 = bd.crc32(?table[0], 16384);
     var disk: [16]u8;
     bd.guid(?disk[0]);
@@ -129,6 +143,7 @@ fun main(argc: u64, argv: **u8) u64 {
     # protective MBR: one partition of type 0xEE covering the disk
     var s: [512]u8;
     bd.clear(?s[0], 512);
+    io.copy(?s[0], ?bootstrap[0], 440);
     s[446 + 2] = 2;
     s[446 + 4] = 0xEE;
     s[446 + 5] = 0xFF;
@@ -140,7 +155,8 @@ fun main(argc: u64, argv: **u8) u64 {
     bd.put32(?s[0], 446 + 12, mbr_len);
     s[510] = 0x55;
     s[511] = 0xAA;
-    var ok: u8 = bd.pwrite(h, 0, ?s[0], 512);
+    var ok: u8 = bd.pwrite(h, 34 * bd.SECTOR, ?bootstrap[512], bios.SIZE - 512);
+    if (ok != 0) { ok = bd.pwrite(h, 0, ?s[0], 512); }
 
     header(?s[0], 1, last, 2, last_usable, ?disk[0], crc);
     if (ok != 0) { ok = bd.pwrite(h, bd.SECTOR, ?s[0], 512); }

@@ -26,6 +26,7 @@ use syscall: machos.arch.x86_64.syscall;
 use vmm:     machos.mm.vmm;
 use heap:    machos.mm.heap;
 use mem:     machos.kern.mem;
+use kprint:  machos.kern.kprint;
 
 pub val MAX: u64 = 1536;
 pub val KSTACK: u64 = 16384;
@@ -632,8 +633,7 @@ pub fun thread_count(p: *Proc) u64 {
 
 # save callee-saved registers and rflags on this stack, park rsp in *from,
 # and resume whatever was parked at `to` (switch_to(from: *u64, to: u64)).
-# rflags travels with each stack so a process blocked inside a system call
-# gets its SMAP state (AC) back, and nobody else inherits it
+# SMAP access is closed before a thread can reach the scheduler.
 #[naked]
 #[symbol("switch_to")]
 fun switch_to(from: *u64, to: u64) {
@@ -883,6 +883,7 @@ fun make_runnable(t: *Proc) {
 
 # give the cpu back to the scheduler loop; returns when picked again
 fun sched() {
+    if (cpu.access_open() != 0) { kprint.panic("SMAP access open at thread switch\0"); }
     val p: *Proc = cur;
     if (p.sched_policy == SCHED_SPORADIC) {
         val now: u64 = sched_time();

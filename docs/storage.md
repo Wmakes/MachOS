@@ -16,7 +16,7 @@ Root can change ownership with `chown USER[:GROUP] FILE...`. `rm` removes files;
 
 ## Device names and mount points
 
-Disks appear under `/dev`, for example `/dev/sda` or `/dev/nvme0n1`. Partitions append a number, with `p` before the number for NVMe:
+ATA/IDE, SATA and USB disks appear under `/dev/sda`, `/dev/sdb`, and so on. NVMe disks appear as `/dev/nvme0n1`. Optical CD/DVD drives use `/dev/sr0`, `/dev/sr1`, and so on. Partitions append a number, with `p` before the number for NVMe:
 
 ```sh
 partname /dev/sda 2
@@ -25,7 +25,7 @@ partname /dev/nvme0n1 2
 
 These print `/dev/sda2` and `/dev/nvme0n1p2` respectively. A disk and its partitions are different devices.
 
-MachOS's installed root is ext2. Mounting also supports FAT16/32 and exFAT, detected from the device contents. The installed EFI system partition is mounted at `/boot/efi`.
+MachOS's installed root is ext2. Mounting also supports FAT16/32, exFAT and read-only ISO9660, detected from the device contents. ISO9660 uses Rock Ridge names and symbolic links when present, or Joliet Unicode names. The installed EFI system partition is mounted at `/boot/efi`.
 
 ## Mount removable storage
 
@@ -42,6 +42,23 @@ umount /mnt/usb
 `mount` without arguments lists current mounts. `umount` accepts a mount directory or device and flushes pending writes. Leave the mounted directory and close programs using it before unmounting. Use `sync` to flush writes without unmounting; use `shutdown` for a clean power-off.
 
 `df -h` shows filesystem capacity. `du -sh PATH` reports apparent file sizes, which can differ from allocated disk space.
+
+## Optical discs
+
+Insert a data CD or DVD into an IDE or SATA ATAPI drive, then mount it:
+
+```sh
+mkdir -p /mnt/cdrom
+mount /dev/sr0 /mnt/cdrom
+ls /mnt/cdrom
+umount /mnt/cdrom
+```
+
+Optical media is read-only. Unmount a disc before ejecting or changing it.
+The driver detects a disc inserted after boot when it is opened or mounted.
+The ISO9660 driver supports long names, Unicode names and Rock Ridge symbolic
+links. Multisession, interleaved, multi-extent files, UDF and disc burning are
+outside the current support.
 
 ## Archives and compression
 

@@ -2,7 +2,8 @@
 # program registers handles with what it wants to do on them (read, write)
 # and a context of its own, and a wait returns the contexts of those that are
 # ready, as epoll does with EPOLLONESHOT: a registration that fired waits for
-# QUEUE_MOD before it fires again. errors and hangups are always reported.
+# QUEUE_MOD before it fires again. errors and full hangups are always reported.
+# a child watch fires once on exit and leaves the child for waitpid.
 # QUEUE_WAKE makes a wait return an EV_WAKE event (context 0) at once.
 #
 # a registration keeps the fd and the handle it named; when the fd no longer
@@ -29,8 +30,8 @@ rec Entry {
     used:    u8;
     armed:   u8;
     fd:      u64;
-    identity: u64;
-    h:       u64;   # the handle fd named when it was registered
+    identity: u64; # handle identity, or the watching parent's pid for a child
+    h:       u64;   # the registered handle, or 0 for a child pid
     context: u64;
     want:    u64;   # EV_READ | EV_WRITE
 }
@@ -48,6 +49,10 @@ pub fun create() *Queue {
 
 # what handle h is ready for now (abi.EV_*)
 pub fun readiness(h: *file.Handle) u64 {
+    if (h.kind == file.QUEUE) {
+        if ((h.queue::*Queue).wake != 0) { ret abi.EV_READ; }
+        ret 0;
+    }
     if (h.kind == file.MQUEUE) {
         val q: *mqueue.Queue = h.queue::*mqueue.Queue;
         var events: u64 = 0;
@@ -82,18 +87,50 @@ pub fun readiness(h: *file.Handle) u64 {
     ret abi.EV_READ | abi.EV_WRITE; # files are always ready
 }
 
-fun find(q: *Queue, fd: u64) *Entry {
+fun find(q: *Queue, fd: u64, child: u8) *Entry {
     var i: u64 = 0;
     for (i < ENTRIES) {
-        if (q.entries[i].used != 0 && q.entries[i].fd == fd) { ret ?q.entries[i]; }
+        val x: *Entry = ?q.entries[i];
+        if (x.used != 0 && x.fd == fd && (x.h == 0)::u8 == child) { ret x; }
         i = i + 1;
     }
     ret nil;
 }
 
+fun unused(q: *Queue) *Entry {
+    var i: u64 = 0;
+    for (i < ENTRIES) {
+        if (q.entries[i].used == 0) { ret ?q.entries[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+pub fun watch_child(q: *Queue, op: u64, pid: u64, parent: u64, context: u64) u64 {
+    var x: *Entry = find(q, pid, 1);
+    if (op == abi.QUEUE_UNWATCH_CHILD) {
+        if (x != nil && x.identity == parent) { x.used = 0; }
+        ret 0;
+    }
+    if (context == 0) { ret e(abi.E_INVAL); }
+    val child: *proc.Proc = proc.find(pid);
+    if (child == nil || child.ppid != parent) { ret e(abi.E_NOENT); }
+    if (x != nil) { ret e(abi.E_EXIST); }
+    x = unused(q);
+    if (x == nil) { ret e(abi.E_NOSPC); }
+    x.used = 1;
+    x.armed = 1;
+    x.fd = pid;
+    x.h = 0;
+    x.identity = parent;
+    x.context = context;
+    x.want = abi.EV_READ;
+    ret 0;
+}
+
 # QUEUE_CTL: h is what fd names now
 pub fun control(q: *Queue, op: u64, fd: u64, h: *file.Handle, want: u64, context: u64) u64 {
-    var x: *Entry = find(q, fd);
+    var x: *Entry = find(q, fd, 0);
     if (x != nil && (x.h != h::u64 || (h != nil && x.identity != h.identity))) { # a stale registration of an earlier handle
         x.used = 0;
         x = nil;
@@ -105,14 +142,7 @@ pub fun control(q: *Queue, op: u64, fd: u64, h: *file.Handle, want: u64, context
     if ((want & (abi.EV_READ | abi.EV_WRITE)) == 0 || context == 0) { ret e(abi.E_INVAL); }
     if (op == abi.QUEUE_ADD) {
         if (x != nil) { ret e(abi.E_EXIST); }
-        var i: u64 = 0;
-        for (i < ENTRIES) {
-            if (q.entries[i].used == 0) {
-                x = ?q.entries[i];
-                brk;
-            }
-            i = i + 1;
-        }
+        x = unused(q);
         if (x == nil) { ret e(abi.E_NOSPC); }
         x.used = 1;
         x.fd = fd;
@@ -143,18 +173,24 @@ fun collect(q: *Queue, out: *abi.QueueEvent, max: u64, handles: *[256]u64) u64 {
     for (i < ENTRIES && n < max) {
         val x: *Entry = ?q.entries[i];
         if (x.used != 0 && x.armed != 0) {
-            if (x.fd >= abi.MAX_HANDLES || (@handles)[x.fd] != x.h || (x.h::*file.Handle).identity != x.identity) {
+            var got: u64 = 0;
+            if (x.h == 0) {
+                val child: *proc.Proc = proc.find(x.fd);
+                if (child == nil || child.ppid != x.identity || child.state == proc.ZOMBIE) { got = abi.EV_READ; }
+            } or (x.fd >= abi.MAX_HANDLES || (@handles)[x.fd] != x.h || (x.h::*file.Handle).identity != x.identity) {
                 x.used = 0; # its fd was closed or reused
             } or {
                 val ready: u64 = readiness(x.h::*file.Handle);
-                val got: u64 = ready & (x.want | abi.EV_ERROR | abi.EV_HANGUP);
-                if (got != 0) {
-                    out[n].context = x.context;
-                    out[n].events = got::u32;
-                    out[n].pad = 0;
-                    n = n + 1;
-                    x.armed = 0; # one shot
-                }
+                got = ready & (x.want | abi.EV_ERROR | abi.EV_HANGUP);
+                if (x.want == abi.EV_WRITE && (x.h::*file.Handle).kind == file.SOCK &&
+                    netio.read_half_closed((x.h::*file.Handle).sock) != 0) { got = got & ~abi.EV_HANGUP; }
+            }
+            if (got != 0) {
+                out[n].context = x.context;
+                out[n].events = got::u32;
+                out[n].pad = 0;
+                n = n + 1;
+                x.armed = 0; # one shot
             }
         }
         i = i + 1;

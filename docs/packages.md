@@ -50,7 +50,7 @@ The optional packages build script renders its Markdown wiki sources into those 
 
 ## Stock package groups
 
-Each stock package has a wiki topic that describes its contents. The groups are [machos-base](packages/machos-base.md), [machos-kernel](packages/machos-kernel.md), [machos-boot](packages/machos-boot.md), [coreutils](packages/coreutils.md), [netutils](packages/netutils.md), [diskutils](packages/diskutils.md), [sysutils](packages/sysutils.md), [accounts](accounts.md), [editors](packages/editors.md), [installer](packages/installer.md), and [wiki](commands/wiki.md).
+Each stock package has a wiki topic that describes its contents. The groups are [machos-base](packages/machos-base.md), [machos-kernel](packages/machos-kernel.md), [machos-firmware](packages/machos-firmware.md), [machos-boot](packages/machos-boot.md), [coreutils](packages/coreutils.md), [netutils](packages/netutils.md), [diskutils](packages/diskutils.md), [sysutils](packages/sysutils.md), [accounts](accounts.md), [editors](packages/editors.md), [installer](packages/installer.md), and [wiki](commands/wiki.md).
 
 ## Update the system
 

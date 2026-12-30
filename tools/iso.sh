@@ -1,5 +1,5 @@
 #!/bin/sh
-# make the live ISO (UEFI): machboot and a FAT image with the kernel and the
+# make the hybrid live ISO: MachBoot and a FAT image with the kernel and the
 # initrd as the ISO's EFI boot image. it boots on its own from a CD, a USB
 # stick (dd it there) or Ventoy, runs MachOS from memory, and can `install`
 # it onto a disk
@@ -34,7 +34,28 @@ mcopy -i "$T/efiboot.img" "$MACHBOOT" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$T/efiboot.img" out/live.conf ::/boot/machboot.conf
 mcopy -i "$T/efiboot.img" kernel/out/kernel/release/kernel.elf ::/boot/kernel.elf
 mcopy -i "$T/efiboot.img" out/release/initrd.tar ::/boot/initrd.tar
-xorriso -as mkisofs -R -J -V MACHOS -e efiboot.img -no-emul-boot -isohybrid-gpt-basdat \
+# BIOS reads the ISO9660 tree directly, and UEFI reads the FAT boot image.
+BIOS=machboot/out/bios/release
+mkdir -p "$T/boot"
+cp out/live.conf "$T/boot/machboot.conf"
+cp kernel/out/kernel/release/kernel.elf "$T/boot/kernel.elf"
+cp out/release/initrd.tar "$T/boot/initrd.tar"
+cp "$BIOS/biosboot.img" "$T/biosboot.img"
+xorriso -as mkisofs -R -J -V MACHOS -iso-level 3 \
+    -b biosboot.img -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -eltorito-alt-boot -e efiboot.img -no-emul-boot \
+    -efi-boot-part --efi-boot-image --protective-msdos-label \
     -o "$ISO" "$T" >/dev/null 2>&1
+# The USB MBR reads the same BIOS payload, in 512-byte sectors. The optical
+# image's first 2048 bytes are its own El Torito entry sector.
+LBA=$(xorriso -indev "$ISO" -report_el_torito plain 2>/dev/null | awk '/El Torito boot img.*BIOS/ {print $NF; exit}')
+test -n "$LBA"
+python3 - machboot/out/bios/release/mbr.bin "$T/usb-mbr.bin" "$(( (LBA + 1) * 4 ))" <<'PY'
+import pathlib, struct, sys
+code = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+struct.pack_into('<IB', code, 3, int(sys.argv[3]), 1)
+pathlib.Path(sys.argv[2]).write_bytes(code)
+PY
+dd if="$T/usb-mbr.bin" of="$ISO" bs=1 conv=notrunc status=none
 rm -rf "$T" out/live.conf
 echo "$ISO"
