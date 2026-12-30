@@ -718,6 +718,11 @@ def ntp_server():
 HTTP_SERVER = []
 
 
+def tcp_reassembly():
+    subprocess.run(["mach", "test", "kernel", "-t", "host", "-p", PROFILE[0], "-a", "tcp-tests"],
+                   cwd=ROOT, check=True)
+
+
 def http_server():
     """a fresh dev disk, and a web server on the host's port 8080 (10.0.2.2
     for MachOS) serving out/headless/www: hello.txt and big.txt (the
@@ -1650,7 +1655,7 @@ TESTS = [
       "ntpdate: server time 1893456000 from 10.0.2.2"]),
 
     ("tcp", False, False,
-     ["--prep", http_server, "--boot", disk,
+     ["--prep", tcp_reassembly, "--prep", http_server, "--boot", disk,
       "wait:" + P, "send:printf 'GET /hello.txt HTTP/1.0\\\\n\\\\n' | nc 10.0.2.2 8080\\n", "wait:" + P,
       "send:printf 'GET /big.txt HTTP/1.0\\\\n\\\\n' | nc 10.0.2.2 8080 > /tmp/big; tail -150000 /tmp/big > /tmp/body; wc -l /tmp/body; sha256sum /tmp/body\\n",
       "wait:" + P, "send:nc 10.0.2.2 1 < /dev/null; cat /proc/net/tcp\\n", "wait:" + P],

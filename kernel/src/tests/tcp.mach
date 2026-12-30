@@ -1,0 +1,125 @@
+# Feed checksummed segments through the real TCP input path without a NIC.
+use machos.net.tcp;
+use machos.net.net;
+use machos.kern.mem;
+
+#[naked]
+#[symbol("_start")]
+fun start() {
+    asm x86-64 {
+        mov rdi, [rsp]
+        lea rsi, [rsp + 8]
+        and rsp, -16
+        call main
+        mov rdi, rax
+        mov rax, 60
+        syscall
+    }
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 { ret 0; }
+
+var storage: [tcp.RX_SIZE]u8;
+
+fun connection(seq: u32) *tcp.Conn {
+    val c: *tcp.Conn = tcp.slot(0);
+    mem.fill(c::u64, 0, $size_of(tcp.Conn)::u64);
+    mem.fill((?storage[0])::u64, 0, tcp.RX_SIZE);
+    c.used = 1;
+    c.owned = 1;
+    c.state = tcp.ESTABLISHED;
+    c.lip = net.LOOPBACK;
+    c.rip = net.LOOPBACK;
+    c.lport = 1234;
+    c.rport = 4321;
+    c.rcv_nxt = seq;
+    c.rx = (?storage[0])::u64;
+    ret c;
+}
+
+fun segment(c: *tcp.Conn, seq: u32, data: *u8, flags: u8) {
+    var packet: [64]u8;
+    val n: u64 = 20 + mem.cstrlen(data);
+    net.put16(?packet[0], c.rport);
+    net.put16(?packet[2], c.lport);
+    net.put32(?packet[4], seq);
+    net.put32(?packet[8], c.snd_nxt);
+    packet[12] = 0x50;
+    packet[13] = flags;
+    net.put16(?packet[14], 65535);
+    mem.copy((?packet[20])::u64, data::u64, n - 20);
+    var pseudo: [12]u8;
+    net.put32(?pseudo[0], c.rip);
+    net.put32(?pseudo[4], c.lip);
+    pseudo[9] = 6;
+    net.put16(?pseudo[10], n::u16);
+    net.put16(?packet[16], net.csum_end(net.csum_add(net.csum_add(0, ?pseudo[0], 12), ?packet[0], n)));
+    tcp.input(c.rip, c.lip, ?packet[0], n);
+}
+
+test tcp__reorder_duplicate_overlap_and_wrap {
+    val c: *tcp.Conn = connection(0xFFFFFFFC);
+    c.rx_start = tcp.BUFSZ - 3;
+    var out: [16]u8;
+    segment(c, 2, "ghij", 0x10);
+    segment(c, 2, "ghij", 0x10);
+    segment(c, 0, "efXX", 0x10);
+    if (c.pending != 6 || c.rcv_nxt != 0xFFFFFFFC || tcp.read(c, ?out[0], 16) != 0) { ret 1; }
+    segment(c, 0xFFFFFFFC, "ab", 0x10);
+    if (tcp.read(c, ?out[0], 16) != 2 || c.rcv_nxt != 0xFFFFFFFE) { ret 2; }
+    segment(c, 0xFFFFFFFD, "bcdXX", 0x10);
+    if (c.pending != 0 || c.rcv_nxt != 6 || tcp.read(c, ?out[2], 14) != 8) { ret 3; }
+    if (mem.equal(?out[0], "abcdefghij", 10) == 0) { ret 4; }
+    segment(c, 0, "efghij", 0x10);
+    if (c.rx_len != 0 || c.rcv_nxt != 6) { ret 5; }
+    ret 0;
+}
+
+test tcp__fin_waits_for_gap_and_is_consumed_once {
+    val c: *tcp.Conn = connection(0xFFFFFFFE);
+    segment(c, 0, "cd", 0x11);
+    segment(c, 0, "cd", 0x11);
+    if (c.peer_fin != 0 || c.rx_len != 0 || c.state != tcp.ESTABLISHED) { ret 1; }
+    segment(c, 2, "ignored", 0x10);
+    segment(c, 0xFFFFFFFE, "ab", 0x10);
+    if (c.peer_fin == 0 || c.state != tcp.CLOSE_WAIT || c.rcv_nxt != 3 || c.pending != 0) { ret 2; }
+    segment(c, 2, "", 0x11);
+    var out: [8]u8;
+    if (c.rcv_nxt != 3 || tcp.read(c, ?out[0], 8) != 4 || mem.equal(?out[0], "abcd", 4) == 0) { ret 3; }
+    ret 0;
+}
+
+test tcp__clip_at_window_and_discard_on_reset {
+    val c: *tcp.Conn = connection(100);
+    c.rx_len = tcp.BUFSZ - 4;
+    segment(c, 104, "x", 0x10);
+    segment(c, 102, "cdef", 0x11);
+    if (c.pending != 2 || c.fin_pending != 0 || c.rcv_nxt != 100) { ret 1; }
+    segment(c, 100, "ab", 0x10);
+    if (c.rx_len != tcp.BUFSZ || c.rcv_nxt != 104 || c.pending != 0) { ret 2; }
+    segment(c, 104, "", 0x11);
+    if (c.peer_fin != 0 || c.fin_pending != 0) { ret 3; }
+    var out: [8]u8;
+    tcp.read(c, ?out[0], 8);
+    segment(c, 107, "xyz", 0x11);
+    if (c.pending != 3 || c.fin_pending == 0) { ret 4; }
+    segment(c, 104, "", 0x14);
+    if (c.state != tcp.CLOSED || c.err != tcp.ERR_RESET || c.pending != 0 || c.fin_pending != 0) { ret 5; }
+    segment(c, 107, "xyz", 0x11);
+    if (c.pending != 0 || c.fin_pending != 0) { ret 6; }
+    ret 0;
+}
+
+test tcp__fin_only_and_overlapping_retransmission {
+    val c: *tcp.Conn = connection(500);
+    segment(c, 505, "", 0x11);
+    segment(c, 502, "cde", 0x10);
+    segment(c, 500, "abXXmore", 0x10);
+    if (c.rcv_nxt != 506 || c.peer_fin == 0 || c.rx_len != 5 || c.pending != 0) { ret 1; }
+    var out: [8]u8;
+    if (tcp.read(c, ?out[0], 8) != 5 || mem.equal(?out[0], "abcde", 5) == 0) { ret 2; }
+    segment(c, 506, "ignored", 0x10);
+    if (c.rcv_nxt != 506 || c.rx_len != 0) { ret 3; }
+    ret 0;
+}
