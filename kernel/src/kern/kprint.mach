@@ -19,6 +19,7 @@ pub val DEBUG:  u64 = 7;
 # counter when it began, and its level
 val RECS: u64 = 2048;
 val TEXT: u64 = 160;
+pub val LOG_MAX: u64 = RECS * (64 + TEXT + 1);
 
 rec Rec {
     seq:   u64;

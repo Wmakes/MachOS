@@ -241,6 +241,17 @@ var umip: u8 = 0;
 
 pub fun has_smep() u8 { ret smep; }
 pub fun has_smap() u8 { ret smap; }
+
+pub fun access_open() u8 {
+    if (smap == 0) { ret 0; }
+    var flags: u64 = 0;
+    asm x86-64 {
+        pushfq
+        pop rax
+        mov {flags}, rax
+    }
+    ret ((flags & (1 << 18)) != 0)::u8;
+}
 pub fun has_umip() u8 { ret umip; }
 
 # no-execute pages, write protection in ring 0, SSE usable everywhere, and

@@ -204,7 +204,7 @@ fun console_read(t: u64, buf: u64, n: u64) u64 {
     ret tty.read(t, buf::*u8, n);
 }
 
-# `buf` must already be checked to be writable user memory
+# File operations receive kernel buffers, including across blocking I/O.
 pub fun read(h: *Handle, buf: u64, n: u64) u64 {
     if ((h.flags & abi.O_READ) == 0) { ret abi.err(abi.E_BADF); }
     if (h.kind == LOCAL_SOCKET) { ret local.read(h.local, buf, n, ((h.flags & abi.O_NONBLOCK) != 0)::u8); }

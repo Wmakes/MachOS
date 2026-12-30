@@ -45,6 +45,7 @@ use smp:    machos.arch.x86_64.smp;
 use fs_lock: machos.kern.fs_lock;
 use work: machos.kern.work;
 use random: machos.kern.random;
+use uaccess: machos.kern.uaccess;
 
 val ARGS_MAX: u64 = 65536;
 val ENV_MAX: u64 = 65536;
@@ -64,6 +65,7 @@ pub fun begin_work(kind: u64) u8 {
     if (work_kind[c] != 0) { ret 0; }
     if (kind == work.IO && fs_lock.owned() == 0) { ret 0; }
     if (t == nil && kind != work.IO) { ret 0; }
+    if (cpu.access_open() != 0) { kprint.panic("SMAP access open before releasing kernel lock\0"); }
     if (t != nil) { proc.process_of(t).bulk_owner = t.pid; }
     work_kind[c] = kind;
     work.started(kind);
@@ -101,7 +103,7 @@ pub fun cleanup_thread(t: *proc.Proc) {
 
 fun pin_call(n: u64, fd: u64) {
     if (n != abi.READ && n != abi.WRITE && n != abi.CONNECT && n != abi.SENDTO &&
-        n != abi.RECVFROM && n != abi.RECVMSG && n != abi.ACCEPT && n != abi.QUEUE_WAIT &&
+        n != abi.RECVFROM && n != abi.RECVMSG && n != abi.ACCEPT && n != abi.ACCEPT4 && n != abi.QUEUE_WAIT &&
         n != abi.MQ_SEND && n != abi.MQ_RECEIVE && n != abi.MQ_NOTIFY) { ret; }
     val h: *file.Handle = handle(fd);
     if (h == nil) { ret; }
@@ -120,12 +122,29 @@ fun buffered_io(h: *file.Handle, user: u64, length: u64, writing: u8) u64 {
     if (size > 65536) { size = 65536; }
     val buffer: u64 = transfer_buffer(size);
     if (buffer == 0) { ret e(abi.E_NOMEM); }
-    if (writing != 0) { mem.copy(buffer, user, size); ret file.write(h, buffer, size); }
-    val count: u64 = file.read(h, buffer, size);
-    if (abi.is_err(count) != 0 || count == 0) { ret count; }
-    if (ok(user, count, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(user, buffer, count);
-    ret count;
+    # Streams and datagrams get one operation. Regular files and disks can
+    # transfer more than one buffer while the filesystem gate is held.
+    var done: u64 = 0;
+    for (done < length) {
+        var chunk: u64 = length - done;
+        if (chunk > size) { chunk = size; }
+        var count: u64 = 0;
+        if (writing != 0) {
+            if (uaccess.from_user(buffer, user + done, chunk) == 0) { ret e(abi.E_FAULT); }
+            count = file.write(h, buffer, chunk);
+        } or {
+            count = file.read(h, buffer, chunk);
+            if (abi.is_err(count) == 0 && uaccess.to_user(user + done, buffer, count) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (abi.is_err(count) != 0) {
+            if (done != 0) { ret done; }
+            ret count;
+        }
+        done = done + count;
+        if (count < chunk || h.kind != file.NODE ||
+            (h.node.kind == abi.KIND_DEV && h.node.dev < vfs.DEV_DISK)) { brk; }
+    }
+    ret done;
 }
 
 fun filesystem_call(n: u64, fd: u64, flags: u64) u8 {
@@ -144,11 +163,7 @@ fun filesystem_call(n: u64, fd: u64, flags: u64) u8 {
          n == abi.PUBLICATION_CAPABILITIES || n == abi.MUNMAP || (n == abi.THREAD_EXIT && fd == 1) || n == abi.FTRUNCATE)::u8;
 }
 
-fun ok(va: u64, n: u64, write: u8) u8 {
-    if (write != 0 && mmap.denies_write(cur(), va, n) != 0) { ret 0; }
-    mmap.touch(cur(), va, n, write); # reserved pages not touched yet get theirs
-    ret vmm.user_ok(cur().pml4, va, n, write);
-}
+fun ok(va: u64, n: u64, write: u8) u8 { ret uaccess.check(va, n, write); }
 
 fun e(code: u64) u64 { ret abi.err(code); }
 
@@ -157,8 +172,8 @@ fun e(code: u64) u64 { ret abi.err(code); }
 fun user_path(va: u64, n: u64, out: *u8) u64 {
     if (n == 0) { ret e(abi.E_NOENT); }
     if (n >= path.MAX) { ret e(abi.E_NAMETOOLONG); }
-    if (ok(va, n, 0) == 0) { ret e(abi.E_FAULT); }
-    val text: *u8 = va::*u8;
+    var text: [512]u8;
+    if (uaccess.from_user((?text[0])::u64, va, n) == 0) { ret e(abi.E_FAULT); }
     var component: u64 = 0;
     var i: u64 = 0;
     for (i < n) {
@@ -170,7 +185,7 @@ fun user_path(va: u64, n: u64, out: *u8) u64 {
         i = i + 1;
     }
     val p: *proc.Proc = cur();
-    val len: u64 = path.resolve(?p.cwd[0], p.cwd_len, va::*u8, n, out);
+    val len: u64 = path.resolve(?p.cwd[0], p.cwd_len, ?text[0], n, out);
     if (len == 0) { ret e(abi.E_NAMETOOLONG); }
     ret len;
 }
@@ -354,10 +369,9 @@ fun sys_spawn(pva: u64, plen: u64, ava: u64, alen: u64, sva: u64) u64 {
     if (ok(ava, alen, 0) == 0) { ret e(abi.E_FAULT); }
 
     val p: *proc.Proc = cur();
-    if (ok(sva, $size_of(abi.Spawn)::u64, 0) == 0) { ret e(abi.E_FAULT); }
     # Snapshot pointer-bearing user metadata before validating its fields.
     var supplied: abi.Spawn;
-    mem.copy((?supplied)::u64, sva, $size_of(abi.Spawn)::u64);
+    if (uaccess.get[abi.Spawn](sva, ?supplied) == 0) { ret e(abi.E_FAULT); }
     val sp: *abi.Spawn = ?supplied;
     val env_len: u64 = sp.env_len;
     if (env_len > ENV_MAX) { ret e(abi.E_INVAL); }
@@ -391,8 +405,8 @@ fun sys_spawn(pva: u64, plen: u64, ava: u64, alen: u64, sva: u64) u64 {
         kn = alen + 1;
         k = heap.alloc(kn);
         if (k == 0) { ret e(abi.E_NOMEM); }
-        mem.copy(k, ava, alen);
-        if (@((ava + alen - 1)::*u8) == 0) { kn = alen; }
+        if (uaccess.from_user(k, ava, alen) == 0) { heap.free(k); ret e(abi.E_FAULT); }
+        if (@((k + alen - 1)::*u8) == 0) { kn = alen; }
     }
     @((k + kn - 1)::*u8) = 0;
     # the environment, copied in; the last string must end in NUL
@@ -403,7 +417,11 @@ fun sys_spawn(pva: u64, plen: u64, ava: u64, alen: u64, sva: u64) u64 {
             heap.free(k);
             ret e(abi.E_NOMEM);
         }
-        mem.copy(ek, sp.env::u64, env_len);
+        if (uaccess.from_user(ek, sp.env::u64, env_len) == 0) {
+            heap.free(k);
+            heap.free(ek);
+            ret e(abi.E_FAULT);
+        }
         @((ek + env_len)::*u8) = 0;
     }
     var el: u64 = env_len;
@@ -429,14 +447,14 @@ fun sys_wait(pid: u64, status: u64, flags: u64) u64 {
                 any = 1;
                 if (c.state == proc.STOPPED && c.report_stop != 0 && (flags & abi.WUNTRACED) != 0) {
                     c.report_stop = 0;
-                    if (status != 0) { @(status::*u64) = (c.stop_sig << 8) | 0x7F; }
+                    if (status != 0 && uaccess.write_word(status, (c.stop_sig << 8) | 0x7F) == 0) { ret e(abi.E_FAULT); }
                     ret c.pid;
                 }
                 if (c.state == proc.ZOMBIE) {
                     val got: u64 = c.pid;
                     p.child_user_ticks = p.child_user_ticks + c.user_ticks + c.child_user_ticks;
                     p.child_system_ticks = p.child_system_ticks + c.system_ticks + c.child_system_ticks;
-                    if (status != 0) { @(status::*u64) = c.exit_code; }
+                    if (status != 0 && uaccess.write_word(status, c.exit_code) == 0) { ret e(abi.E_FAULT); }
                     proc.reap(c);
                     ret got;
                 }
@@ -526,7 +544,7 @@ fun copy_in(va: u64, n: u64, out: *u64, out_len: *u64) u64 {
     if (ok(va, n, 0) == 0) { ret e(abi.E_FAULT); }
     val k: u64 = heap.alloc(n + 1);
     if (k == 0) { ret e(abi.E_NOMEM); }
-    mem.copy(k, va, n);
+    if (uaccess.from_user(k, va, n) == 0) { heap.free(k); ret e(abi.E_FAULT); }
     var kn: u64 = n;
     if (@((k + n - 1)::*u8) != 0) {
         @((k + n)::*u8) = 0;
@@ -563,10 +581,22 @@ fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
     # the environment is NUL-separated strings ending in an empty one
     var elen: u64 = 0;
     if (eva != 0) {
+        # Stop at the first empty string without reading past a page boundary.
+        var chunk: [256]u8;
+        var previous_zero: u8 = 1;
         for (elen < ENV_MAX) {
-            if (ok(eva + elen, 1, 0) == 0) { ret e(abi.E_FAULT); }
-            if (@((eva + elen)::*u8) == 0 && (elen == 0 || @((eva + elen - 1)::*u8) == 0)) { brk; }
-            elen = elen + 1;
+            var size: u64 = 4096 - ((eva + elen) & 4095);
+            if (size > 256) { size = 256; }
+            if (size > ENV_MAX - elen) { size = ENV_MAX - elen; }
+            if (uaccess.from_user((?chunk[0])::u64, eva + elen, size) == 0) { ret e(abi.E_FAULT); }
+            var i: u64 = 0;
+            for (i < size) {
+                if (chunk[i] == 0 && previous_zero != 0) { brk; }
+                previous_zero = (chunk[i] == 0)::u8;
+                i = i + 1;
+            }
+            elen = elen + i;
+            if (i < size) { brk; }
         }
     }
     var args: u64 = 0;
@@ -753,7 +783,7 @@ fun sys_readdir(h: u64, idx: u64, out: u64) u64 {
     if (ok(out, $size_of(abi.Entry)::u64, 1) == 0) { ret e(abi.E_FAULT); }
     val c: *vfs.Node = vfs.nth_child(f.node, idx);
     if (c == nil) { ret 0; }
-    val en: *abi.Entry = out::*abi.Entry;
+    var en: abi.Entry;
     en.kind = c.kind;
     en.size = c.size;
     en.mtime = vfs.mtime_of(c);
@@ -763,6 +793,7 @@ fun sys_readdir(h: u64, idx: u64, out: u64) u64 {
     en.name_len = c.name_len;
     if (en.name_len > 59) { en.name_len = 59; }
     mem.copy((?en.name[0])::u64, (?c.name[0])::u64, en.name_len);
+    if (uaccess.put[abi.Entry](out, ?en) == 0) { ret e(abi.E_FAULT); }
     ret 1;
 }
 
@@ -776,7 +807,9 @@ fun sys_stat(pva: u64, plen: u64, out: u64, flags: u64) u64 {
     var fr: u64 = 0;
     if (nd == nil) { fr = e(abi.E_NOENT); if (vfs.was_looped() != 0) { fr = e(abi.E_LOOP); } if (vfs.was_denied() != 0) { fr = e(abi.E_ACCES); } }
     if (abi.is_err(fr) != 0) { ret fr; }
-    fill_stat(nd, out::*abi.Stat);
+    var st: abi.Stat;
+    fill_stat(nd, ?st);
+    if (uaccess.put[abi.Stat](out, ?st) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -794,10 +827,11 @@ fun sys_readlink(pva: u64, plen: u64, buf: u64, capacity: u64) u64 {
     if (nd.size >= path.MAX) { ret e(abi.E_NAMETOOLONG); }
     if (nd.size >= capacity) { ret e(abi.E_RANGE); }
     if (ok(buf, nd.size + 1, 1) == 0) { ret e(abi.E_FAULT); }
-    val got: u64 = vfs.read(nd, 0, buf, nd.size);
+    val got: u64 = vfs.read(nd, 0, (?full[0])::u64, nd.size);
     if (abi.is_err(got) != 0) { ret got; }
     if (got != nd.size) { ret e(abi.E_IO); }
-    @((buf + got)::*u8) = 0;
+    full[got] = 0;
+    if (uaccess.to_user(buf, (?full[0])::u64, got + 1) == 0) { ret e(abi.E_FAULT); }
     ret got;
 }
 
@@ -984,8 +1018,7 @@ fun sys_getcwd(buf: u64, len: u64) u64 {
     val p: *proc.Proc = cur();
     var n: u64 = p.cwd_len;
     if (n > len) { n = len; }
-    if (ok(buf, n, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(buf, (?p.cwd[0])::u64, n);
+    if (uaccess.to_user(buf, (?p.cwd[0])::u64, n) == 0) { ret e(abi.E_FAULT); }
     ret p.cwd_len;
 }
 
@@ -1015,15 +1048,16 @@ fun sys_pipe(out: u64, socket_kind: u64) u64 {
         ret wi;
     }
     if ((socket_kind & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[ri] = abi.FD_CLOEXEC::u8; cur().fdflags[wi] = abi.FD_CLOEXEC::u8; }
-    val o: *u64 = out::*u64;
-    o[0] = ri;
-    o[1] = wi;
+    var pair: [2]u64;
+    pair[0] = ri;
+    pair[1] = wi;
+    if (uaccess.put[[2]u64](out, ?pair) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
 fun sys_info(out: u64) u64 {
     if (ok(out, $size_of(abi.Info)::u64, 1) == 0) { ret e(abi.E_FAULT); }
-    val i: *abi.Info = out::*abi.Info;
+    var i: abi.Info;
     i.mem_total = pmm.total_pages() * 4096;
     i.mem_free = pmm.free_pages() * 4096;
     i.heap_used = heap.used();
@@ -1039,6 +1073,7 @@ fun sys_info(out: u64) u64 {
         i.cpu_ticks[c] = proc.all_ticks(c);
         c = c + 1;
     }
+    if (uaccess.put[abi.Info](out, ?i) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1050,7 +1085,7 @@ fun sys_procs(idx: u64, out: u64) u64 {
         val p: *proc.Proc = proc.slot(i);
         if (p.state != proc.FREE && p.leader == nil) {
             if (seen == idx) {
-                val pi: *abi.ProcInfo = out::*abi.ProcInfo;
+                var pi: abi.ProcInfo;
                 pi.pid = p.pid;
                 pi.uid = p.uid;
                 pi.ppid = p.ppid;
@@ -1060,6 +1095,7 @@ fun sys_procs(idx: u64, out: u64) u64 {
                 pi.cpu_ticks = p.cpu_ticks;
                 pi.name_len = p.name_len;
                 mem.copy((?pi.name[0])::u64, (?p.name[0])::u64, p.name_len);
+                if (uaccess.put[abi.ProcInfo](out, ?pi) == 0) { ret e(abi.E_FAULT); }
                 ret 1;
             }
             seen = seen + 1;
@@ -1240,8 +1276,7 @@ fun sys_mounts(idx: u64, out: u64) u64 {
     if (ok(out, $size_of(abi.MountInfo)::u64, 1) == 0) { ret e(abi.E_FAULT); }
     val m: *mount.Mount = mount.nth(idx);
     if (m == nil) { ret 0; }
-    val mi: *abi.MountInfo = out::*abi.MountInfo;
-    mem.fill(out, 0, $size_of(abi.MountInfo)::u64);
+    var mi: abi.MountInfo;
     val b: *parts.Bdev = parts.find(m.disk, m.start);
     if (b != nil) { parts.dev_name(b, ?mi.dev[0]); }
     if (m.root == nil) {
@@ -1255,6 +1290,7 @@ fun sys_mounts(idx: u64, out: u64) u64 {
     mount.space(m, ?mi.total, ?mi.free);
     val kn: *u8 = mount.kind_name(m);
     mem.copy((?mi.fstype[0])::u64, kn::u64, mem.cstrlen(kn));
+    if (uaccess.put[abi.MountInfo](out, ?mi) == 0) { ret e(abi.E_FAULT); }
     ret 1;
 }
 
@@ -1300,10 +1336,11 @@ fun put_str(dst: *u8, s: *u8) {
 
 fun sys_uname(out: u64) u64 {
     if (ok(out, $size_of(abi.Uname)::u64, 1) == 0) { ret e(abi.E_FAULT); }
-    val u: *abi.Uname = out::*abi.Uname;
+    var u: abi.Uname;
     put_str(?u.sysname[0], "MachOS\0");
     put_str(?u.release[0], version.VERSION);
     put_str(?u.machine[0], "x86_64\0");
+    if (uaccess.put[abi.Uname](out, ?u) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1319,7 +1356,7 @@ fun sys_tcgetattr(h: u64, out: u64) u64 {
     val r: u64 = tty_handle(h);
     if (abi.is_err(r) != 0) { ret r; }
     if (ok(out, $size_of(abi.Termios)::u64, 1) == 0) { ret e(abi.E_FAULT); }
-    val t: *abi.Termios = out::*abi.Termios;
+    var t: abi.Termios;
     t.lflag = tty.get_lflag(r);
     t.rows = fbcon.rows_of();
     t.cols = fbcon.cols_of();
@@ -1327,14 +1364,16 @@ fun sys_tcgetattr(h: u64, out: u64) u64 {
         t.rows = 24;
         t.cols = 80;
     }
+    if (uaccess.put[abi.Termios](out, ?t) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
 fun sys_tcsetattr(h: u64, in: u64) u64 {
     val r: u64 = tty_handle(h);
     if (abi.is_err(r) != 0) { ret r; }
-    if (ok(in, $size_of(abi.Termios)::u64, 0) == 0) { ret e(abi.E_FAULT); }
-    tty.set_lflag(r, (@(in::*abi.Termios)).lflag);
+    var t: abi.Termios;
+    if (uaccess.get[abi.Termios](in, ?t) == 0) { ret e(abi.E_FAULT); }
+    tty.set_lflag(r, t.lflag);
     ret 0;
 }
 
@@ -1366,8 +1405,7 @@ fun sys_pread(h: u64, buf: u64, n: u64, off: u64, writing: u8) u64 {
     val flags: u64 = f.flags;
     f.offset = off;
     f.flags = f.flags & ~abi.O_APPEND;
-    var r: u64 = 0;
-    if (writing != 0) { r = file.write(f, buf, n); } or { r = file.read(f, buf, n); }
+    val r: u64 = buffered_io(f, buf, n, writing);
     f.offset = saved;
     f.flags = flags;
     ret r;
@@ -1383,16 +1421,14 @@ fun sys_fdpath(h: u64, buf: u64, len: u64) u64 {
     val n: u64 = vfs.path_of(f.node, ?p[0]);
     var k: u64 = n;
     if (k > len) { k = len; }
-    if (ok(buf, k, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(buf, (?p[0])::u64, k);
+    if (uaccess.to_user(buf, (?p[0])::u64, k) == 0) { ret e(abi.E_FAULT); }
     ret n;
 }
 
 fun sys_exepath(buf: u64, capacity: u64) u64 {
     val p: *proc.Proc = cur();
     if (capacity <= p.exe_len) { ret e(abi.E_RANGE); }
-    if (ok(buf, p.exe_len + 1, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(buf, (?p.exe_path[0])::u64, p.exe_len + 1);
+    if (uaccess.to_user(buf, (?p.exe_path[0])::u64, p.exe_len + 1) == 0) { ret e(abi.E_FAULT); }
     ret p.exe_len;
 }
 
@@ -1414,9 +1450,10 @@ fun sys_clock(id: u64, out: u64, target: u64) u64 {
         ns = ticks * (1000000000 / apic.HZ);
     }
     or { ret e(abi.E_INVAL); }
-    val ts: *abi.Timespec = out::*abi.Timespec;
+    var ts: abi.Timespec;
     ts.sec = ns / 1000000000;
     ts.nsec = ns % 1000000000;
+    if (uaccess.put[abi.Timespec](out, ?ts) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1426,7 +1463,18 @@ fun sys_getrandom(buf: u64, n: u64) u64 {
     if (n > 0x100000) { ret e(abi.E_INVAL); }
     if (ok(buf, n, 1) == 0) { ret e(abi.E_FAULT); }
     if (n == 0) { ret 0; }
-    if (random.fill(buf::*u8, n) == 0) { ret e(abi.E_AGAIN); }
+    var capacity: u64 = n;
+    if (capacity > 65536) { capacity = 65536; }
+    val buffer: u64 = transfer_buffer(capacity);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    var at: u64 = 0;
+    for (at < n) {
+        var size: u64 = n - at;
+        if (size > capacity) { size = capacity; }
+        if (random.fill(buffer::*u8, size) == 0) { ret e(abi.E_AGAIN); }
+        if (uaccess.to_user(buf + at, buffer, size) == 0) { ret e(abi.E_FAULT); }
+        at = at + size;
+    }
     ret n;
 }
 
@@ -1468,9 +1516,16 @@ fun sys_socket(domain: u64, kind_flags: u64, proto: u64) u64 {
 
 # a user sockaddr_in at va (len bytes): its ip and port
 fun user_addr(va: u64, len: u64, ip: *u32, port: *u16) u64 {
-    if (len < 16 || ok(va, 16, 0) == 0) { ret e(abi.E_FAULT); }
-    if (socket.get_addr(va::*u8, ip, port) == 0) { ret e(abi.E_INVAL); }
+    var addr: [16]u8;
+    if (len < 16 || uaccess.get[[16]u8](va, ?addr) == 0) { ret e(abi.E_FAULT); }
+    if (socket.get_addr(?addr[0], ip, port) == 0) { ret e(abi.E_INVAL); }
     ret 0;
+}
+
+fun put_addr(va: u64, ip: u32, port: u16) u8 {
+    var addr: [16]u8;
+    socket.put_addr(?addr[0], ip, port);
+    ret uaccess.put[[16]u8](va, ?addr);
 }
 
 fun sys_bind(h: u64, va: u64, len: u64) u64 {
@@ -1530,7 +1585,7 @@ fun sys_sendto(h: u64, buf: u64, len: u64, va: u64, alen: u64) u64 {
     if (size > 65536) { if (s.kind != socket.TCP) { ret e(abi.E_2BIG); } size = 65536; }
     val buffer: u64 = transfer_buffer(size);
     if (buffer == 0) { ret e(abi.E_NOMEM); }
-    mem.copy(buffer, buf, size);
+    if (uaccess.from_user(buffer, buf, size) == 0) { ret e(abi.E_FAULT); }
     ret netio.send(s, buffer::*u8, size, ip, port);
 }
 
@@ -1550,9 +1605,10 @@ fun sys_recvfrom(h: u64, buf: u64, len: u64, va: u64, alen: u64) u64 {
     if (abi.is_err(n) != 0) { ret n; }
     if (ok(buf, n, 1) == 0 || (va != 0 && ok(va, 16, 1) == 0) ||
         (alen != 0 && ok(alen, 4, 1) == 0)) { ret e(abi.E_FAULT); }
-    mem.copy(buf, buffer, n);
-    if (va != 0) { socket.put_addr(va::*u8, ip, port); }
-    if (alen != 0) { @(alen::*u32) = 16; }
+    if (uaccess.to_user(buf, buffer, n) == 0) { ret e(abi.E_FAULT); }
+    if (va != 0 && put_addr(va, ip, port) == 0) { ret e(abi.E_FAULT); }
+    val addr_len: u32 = 16;
+    if (alen != 0 && uaccess.put[u32](alen, ?addr_len) == 0) { ret e(abi.E_FAULT); }
     ret n;
 }
 
@@ -1572,8 +1628,8 @@ fun sys_recvmsg(h: u64, buf: u64, len: u64, metadata: u64) u64 {
     val count: u64 = netio.recv_message(s, buffer::*u8, size, ?ip, ?port, ?info);
     if (abi.is_err(count) != 0) { ret count; }
     if (ok(buf, count, 1) == 0 || ok(metadata, $size_of(abi.RecvMeta)::u64, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(buf, buffer, count);
-    mem.copy(metadata, (?info)::u64, $size_of(abi.RecvMeta)::u64);
+    if (uaccess.to_user(buf, buffer, count) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.put[abi.RecvMeta](metadata, ?info) == 0) { ret e(abi.E_FAULT); }
     ret count;
 }
 
@@ -1636,7 +1692,11 @@ fun sys_accept(h: u64, va: u64, flags: u64) u64 {
     var err: u64 = 0;
     val ns: *socket.Sock = netio.tcp_accept(s, ?err);
     if (ns == nil) { ret err; }
-    if (va != 0 && ok(va, 16, 1) == 0) { netio.close(ns); socket.release(ns); ret e(abi.E_FAULT); }
+    if (va != 0 && put_addr(va, ns.peer_ip, ns.peer_port) == 0) {
+        netio.close(ns);
+        socket.release(ns);
+        ret e(abi.E_FAULT);
+    }
     ns.nonblock = ((flags & abi.SOCK_NONBLOCK) != 0)::u8;
     val nh: *file.Handle = file.open_socket(ns);
     if (nh == nil) {
@@ -1651,7 +1711,6 @@ fun sys_accept(h: u64, va: u64, flags: u64) u64 {
         ret idx;
     }
     if ((flags & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[idx] = abi.FD_CLOEXEC::u8; }
-    if (va != 0) { socket.put_addr(va::*u8, ns.peer_ip, ns.peer_port); }
     ret idx;
 }
 
@@ -1669,7 +1728,7 @@ fun sys_getpeername(h: u64, va: u64) u64 {
     if (s == nil) { ret e(abi.E_BADF); }
     if (s.connected == 0) { ret e(abi.E_NOTCONN); }
     if (ok(va, 16, 1) == 0) { ret e(abi.E_FAULT); }
-    socket.put_addr(va::*u8, s.peer_ip, s.peer_port);
+    if (put_addr(va, s.peer_ip, s.peer_port) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1682,7 +1741,7 @@ fun sys_getsockname(h: u64, va: u64) u64 {
         val c: *tcp.Conn = s.conn::*tcp.Conn;
         if (c.state != tcp.LISTEN) { ip = c.lip; }
     } or (ip == 0 && s.connected != 0) { ip = net.source_for(s.peer_ip); }
-    socket.put_addr(va::*u8, ip, s.port);
+    if (put_addr(va, ip, s.port) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1729,8 +1788,7 @@ fun sys_queue_wait(qh: u64, out: u64, max: u64, ms: u64) u64 {
     val count: u64 = queue.wait(q, buffer::*abi.QueueEvent, max, ms, ?cur().handles);
     if (abi.is_err(count) != 0 || count == 0) { ret count; }
     val used: u64 = count * $size_of(abi.QueueEvent)::u64;
-    if (ok(out, used, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(out, buffer, used);
+    if (uaccess.to_user(out, buffer, used) == 0) { ret e(abi.E_FAULT); }
     ret count;
 }
 
@@ -1765,13 +1823,11 @@ fun sys_thread_exit(run_exit_handlers: u64, stack: u64, size: u64, completion: u
         exit.exit_with(0);
     }
 
-    if (t.clear_tid != 0 && ok(t.clear_tid, 8, 1) != 0) {
-        @(t.clear_tid::*u64) = 0;
+    if (t.clear_tid != 0 && uaccess.write_word(t.clear_tid, 0) != 0) {
         proc.futex_wake(cur(), t.clear_tid, 0xFFFFFFFF);
     }
     if (run_exit_handlers == 1 && size != 0) { mmap.munmap(p, stack, size); }
-    if (run_exit_handlers == 1 && completion != 0 && ok(completion, 8, 1) != 0) {
-        @(completion::*u64) = 0;
+    if (run_exit_handlers == 1 && completion != 0 && uaccess.write_word(completion, 0) != 0) {
         proc.futex_wake(p, futex_key(completion), 0xFFFFFFFF);
     }
     # Scheduling away must not hold the filesystem gate.
@@ -1792,11 +1848,10 @@ fun futex_key(addr: u64) u64 {
 }
 
 fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
-    if ((addr & (bytes - 1)) != 0 || ok(addr, bytes, 0) == 0) { ret e(abi.E_FAULT); }
-    if (bytes == 4) {
-        if (expected > 0xFFFFFFFF) { ret e(abi.E_INVAL); }
-        if ((@(addr::*u32))::u64 != expected) { ret e(abi.E_AGAIN); }
-    } or { if (@(addr::*u64) != expected) { ret e(abi.E_AGAIN); } }
+    var value: u64;
+    if ((addr & (bytes - 1)) != 0 || uaccess.read_word(addr, bytes, ?value) == 0) { ret e(abi.E_FAULT); }
+    if (bytes == 4 && expected > 0xFFFFFFFF) { ret e(abi.E_INVAL); }
+    if (value != expected) { ret e(abi.E_AGAIN); }
     var t: u64 = 0;
     if (ms != 0) {
         # the next tick may be imminent; only whole subsequent ticks count.
@@ -1833,7 +1888,7 @@ fun sys_fcntl(h: u64, cmd: u64, arg: u64) u64 {
     if (cmd >= 20 && cmd <= 22) {
         if (ok(arg, 40, 1) == 0) { ret e(abi.E_FAULT); }
         var data: [5]u64;
-        mem.copy((?data[0])::u64, arg, 40);
+        if (uaccess.get[[5]u64](arg, ?data) == 0) { ret e(abi.E_FAULT); }
         val held: *file.Handle = file.dup(f);
         fin { file.close(held); }
         var result: u64 = record_locks.operate(p, held, cmd - 20, ?data[0]);
@@ -1850,8 +1905,7 @@ fun sys_fcntl(h: u64, cmd: u64, arg: u64) u64 {
         }
         if (abi.is_err(result) != 0) { ret result; }
         if (cmd == 20) {
-            if (ok(arg, 40, 1) == 0) { ret e(abi.E_FAULT); }
-            mem.copy(arg, (?data[0])::u64, 40);
+            if (uaccess.put[[5]u64](arg, ?data) == 0) { ret e(abi.E_FAULT); }
         }
         ret 0;
     }
@@ -1886,11 +1940,10 @@ fun sys_fstat(h: u64, out: u64) u64 {
     val f: *file.Handle = handle(h);
     if (f == nil) { ret e(abi.E_BADF); }
     if (ok(out, $size_of(abi.Stat)::u64, 1) == 0) { ret e(abi.E_FAULT); }
-    val st: *abi.Stat = out::*abi.Stat;
+    var st: abi.Stat;
     if (f.kind == file.NODE) {
-        fill_stat(f.node, st);
+        fill_stat(f.node, ?st);
     } or {
-        mem.fill(st::u64, 0, $size_of(abi.Stat)::u64);
         st.mode = 0o600;
         st.kind = abi.KIND_PIPE;
         if (f.kind == file.SOCK || f.kind == file.LOCAL_SOCKET) { st.kind = abi.KIND_SOCKET; }
@@ -1903,6 +1956,7 @@ fun sys_fstat(h: u64, out: u64) u64 {
         if (f.kind == file.PIPE_R || f.kind == file.PIPE_W) { st.ino = f.pipe::u64; }
         st.nlink = 1;
     }
+    if (uaccess.put[abi.Stat](out, ?st) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -1923,7 +1977,8 @@ fun sys_sleep(ms: u64) u64 {
 # symlinks store their target without following the final directory entry
 fun sys_symlink(target: u64, length: u64, pva: u64, plen: u64) u64 {
     if (length == 0 || length >= path.MAX) { ret e(abi.E_INVAL); }
-    if (ok(target, length, 0) == 0) { ret e(abi.E_FAULT); }
+    var link: [512]u8;
+    if (uaccess.from_user((?link[0])::u64, target, length) == 0) { ret e(abi.E_FAULT); }
     var full: [512]u8;
     val n: u64 = user_path(pva, plen, ?full[0]);
     if (abi.is_err(n) != 0) { ret n; }
@@ -1937,7 +1992,7 @@ fun sys_symlink(target: u64, length: u64, pva: u64, plen: u64) u64 {
     var nd: *vfs.Node = nil;
     val made: u64 = vfs.create(dir, ?full[b], n - b, abi.KIND_LINK, 0x1FF, ?nd);
     if (abi.is_err(made) != 0) { ret made; }
-    val wrote: u64 = vfs.write(nd, 0, target, length);
+    val wrote: u64 = vfs.write(nd, 0, (?link[0])::u64, length);
     if (wrote != length) {
         vfs.unlink(nd);
         if (abi.is_err(wrote) != 0) { ret wrote; }
@@ -1973,15 +2028,14 @@ fun sys_thread_name(set: u64, buffer: u64, capacity: u64, tid: u64) u64 {
     }
     if (set != 0) {
         if (capacity > 15) { ret e(abi.E_RANGE); }
-        if (ok(buffer, capacity, 0) == 0) { ret e(abi.E_FAULT); }
-        mem.copy((?t.name[0])::u64, buffer, capacity);
+        if (uaccess.from_user((?t.name[0])::u64, buffer, capacity) == 0) { ret e(abi.E_FAULT); }
         t.name_len = capacity;
         ret 0;
     }
     if (capacity <= t.name_len) { ret e(abi.E_RANGE); }
-    if (ok(buffer, t.name_len + 1, 1) == 0) { ret e(abi.E_FAULT); }
-    mem.copy(buffer, (?t.name[0])::u64, t.name_len);
-    @((buffer + t.name_len)::*u8) = 0;
+    var name: [32]u8;
+    mem.copy((?name[0])::u64, (?t.name[0])::u64, t.name_len);
+    if (uaccess.to_user(buffer, (?name[0])::u64, t.name_len + 1) == 0) { ret e(abi.E_FAULT); }
     ret t.name_len;
 }
 
@@ -1997,30 +2051,32 @@ fun sys_affinity(set: u64, words: u64, capacity: u64, required: u64) u64 {
     if (set != 0) {
         if (capacity == 0 || capacity > 256) { ret e(abi.E_INVAL); }
         if (ok(words, capacity * 8, 0) == 0) { ret e(abi.E_FAULT); }
-        val mask: u64 = @(words::*u64);
+        var mask: u64;
+        if (uaccess.get[u64](words, ?mask) == 0) { ret e(abi.E_FAULT); }
         if (mask == 0 || (mask & ~allowed) != 0) { ret e(abi.E_INVAL); }
         var i: u64 = 1;
         for (i < capacity) {
-            if (@((words + i * 8)::*u64) != 0) { ret e(abi.E_INVAL); }
+            var extra: u64;
+            if (uaccess.get[u64](words + i * 8, ?extra) == 0) { ret e(abi.E_FAULT); }
+            if (extra != 0) { ret e(abi.E_INVAL); }
             i = i + 1;
         }
         t.affinity = mask;
         ret 0;
     }
-    if (ok(required, 8, 1) == 0) { ret e(abi.E_FAULT); }
-    @(required::*u64) = 1;
+    if (uaccess.write_word(required, 1) == 0) { ret e(abi.E_FAULT); }
     if (capacity == 0) { ret e(abi.E_RANGE); }
     if (ok(words, 8, 1) == 0) { ret e(abi.E_FAULT); }
     var mask: u64 = t.affinity;
     if (mask == 0) { mask = allowed; }
-    @(words::*u64) = mask;
+    if (uaccess.write_word(words, mask) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
 fun mq_deadline(user: u64) u64 {
     if (user == 0) { ret 0; }
-    if (ok(user, 16, 0) == 0) { ret e(abi.E_FAULT); }
-    val ts: *abi.Timespec = user::*abi.Timespec;
+    var ts: abi.Timespec;
+    if (uaccess.get[abi.Timespec](user, ?ts) == 0) { ret e(abi.E_FAULT); }
     val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
     if (ns >= 1000000000) { ret e(abi.E_INVAL); }
     if (sec::i64 < 0) { ret 1; }
@@ -2033,18 +2089,20 @@ fun mq_deadline(user: u64) u64 {
 
 fun sys_mq_open(name: u64, length: u64, flags: u64, mode: u64, attrs: u64) u64 {
     if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
-    if (ok(name, length, 0) == 0) { ret e(abi.E_FAULT); }
+    var path: [256]u8;
+    if (uaccess.from_user((?path[0])::u64, name, length) == 0) { ret e(abi.E_FAULT); }
     if ((flags & ~(abi.O_READ | abi.O_WRITE | abi.O_CREATE | abi.O_EXCL | abi.O_NONBLOCK | abi.O_CLOEXEC)) != 0 || (flags & (abi.O_READ | abi.O_WRITE)) == 0) { ret e(abi.E_INVAL); }
     var opened: u64 = 0; var index: u64 = 0;
     for (index < abi.MAX_HANDLES) { val f: *file.Handle = handle(index); if (f != nil && f.kind == file.MQUEUE) { opened = opened + 1; } index = index + 1; }
     if (opened >= 64) { ret e(abi.E_MFILE); }
     var max: u64 = 10; var size: u64 = 8192;
     if (attrs != 0 && (flags & abi.O_CREATE) != 0) {
-        if (ok(attrs, 16, 0) == 0) { ret e(abi.E_FAULT); }
-        val a: *u64 = attrs::*u64; max = a[0]; size = a[1];
+        var a: [2]u64;
+        if (uaccess.get[[2]u64](attrs, ?a) == 0) { ret e(abi.E_FAULT); }
+        max = a[0]; size = a[1];
     }
     var q: *mqueue.Queue = nil;
-    val created: u64 = mqueue.open(name::*u8, length, flags, mode, max, size, ?q);
+    val created: u64 = mqueue.open(?path[0], length, flags, mode, max, size, ?q);
     if (abi.is_err(created) != 0) { ret created; }
     val h: *file.Handle = file.open_mqueue(q, flags);
     if (h == nil) { mqueue.close(q); ret e(abi.E_NOMEM); }
@@ -2055,8 +2113,9 @@ fun sys_mq_open(name: u64, length: u64, flags: u64, mode: u64, attrs: u64) u64 {
 }
 fun sys_mq_unlink(name: u64, length: u64) u64 {
     if (length == 0 || length > 255) { ret e(abi.E_NAMETOOLONG); }
-    if (ok(name, length, 0) == 0) { ret e(abi.E_FAULT); }
-    ret mqueue.unlink(name::*u8, length);
+    var path: [256]u8;
+    if (uaccess.from_user((?path[0])::u64, name, length) == 0) { ret e(abi.E_FAULT); }
+    ret mqueue.unlink(?path[0], length);
 }
 fun sys_mq_io(fd: u64, buf: u64, length: u64, prio: u64, deadline: u64, writing: u8) u64 {
     val h: *file.Handle = handle(fd);
@@ -2075,15 +2134,15 @@ fun sys_mq_io(fd: u64, buf: u64, length: u64, prio: u64, deadline: u64, writing:
     if (buffer == 0) { ret e(abi.E_NOMEM); }
     val nb: u8 = ((h.flags & abi.O_NONBLOCK) != 0)::u8;
     if (writing != 0) {
-        mem.copy(buffer, buf, size);
+        if (uaccess.from_user(buffer, buf, size) == 0) { ret e(abi.E_FAULT); }
         ret mqueue.send(q, buffer, length, prio, nb, until);
     }
     var priority: u64 = 0;
     val result: u64 = mqueue.receive(q, buffer, length, ?priority, nb, until);
     if (abi.is_err(result) != 0) { ret result; }
     if (ok(buf, result, 1) == 0 || (prio != 0 && ok(prio, 8, 1) == 0)) { ret e(abi.E_FAULT); }
-    mem.copy(buf, buffer, result);
-    if (prio != 0) { @(prio::*u64) = priority; }
+    if (uaccess.to_user(buf, buffer, result) == 0) { ret e(abi.E_FAULT); }
+    if (prio != 0 && uaccess.write_word(prio, priority) == 0) { ret e(abi.E_FAULT); }
     ret result;
 }
 fun sys_mq_attr(fd: u64, flags: u64, out: u64) u64 {
@@ -2093,8 +2152,9 @@ fun sys_mq_attr(fd: u64, flags: u64, out: u64) u64 {
     if (out != 0) {
         if (ok(out, 32, 1) == 0) { ret e(abi.E_FAULT); }
         val q: *mqueue.Queue = h.queue::*mqueue.Queue;
-        val a: *u64 = out::*u64;
+        var a: [4]u64;
         a[0] = h.flags & abi.O_NONBLOCK; a[1] = q.maxmsg; a[2] = q.msgsize; a[3] = q.count;
+        if (uaccess.put[[4]u64](out, ?a) == 0) { ret e(abi.E_FAULT); }
     }
     if (flags != 0xFFFFFFFFFFFFFFFF) { h.flags = (h.flags & ~abi.O_NONBLOCK) | flags; }
     ret 0;
@@ -2189,9 +2249,10 @@ fun sys_posix_sched(op: u64, tid: u64, policy: u64, priority: u64, out: u64) u64
         var bytes: u64 = 16;
         if (op != 0) { bytes = 48; }
         if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
-        val a: *u64 = out::*u64;
+        var a: [6]u64;
         a[0] = old_policy; a[1] = old_priority;
         if (op != 0) { a[2] = ss.low; a[3] = ss.period; a[4] = ss.budget; a[5] = ss.maximum; }
+        if (uaccess.to_user(out, (?a[0])::u64, bytes) == 0) { ret e(abi.E_FAULT); }
         ret 0;
     }
     if (op == 9) {
@@ -2205,16 +2266,16 @@ fun sys_posix_sched(op: u64, tid: u64, policy: u64, priority: u64, out: u64) u64
     var params: [6]u64;
     params[0] = policy; params[1] = priority;
     if (op == 5 || op == 6 || op == 7) {
-        if (ok(out, 48, 0) == 0) { ret e(abi.E_FAULT); }
-        mem.copy((?params[0])::u64, out, 48);
+        if (uaccess.get[[6]u64](out, ?params) == 0) { ret e(abi.E_FAULT); }
     }
     if (op == 1 || op == 5) { params[0] = old_policy; }
     if (valid_scheduling(params[0], params[1], params[2], params[3], params[4], params[5]) == 0) { ret e(abi.E_INVAL); }
     if (cur().euid != 0 && (owner.uid != cur().euid || params[0] != 0 || params[1] > old_priority)) { ret e(abi.E_PERM); }
     if (op < 3 && out != 0) {
         if (ok(out, 16, 1) == 0) { ret e(abi.E_FAULT); }
-        val previous: *u64 = out::*u64;
+        var previous: [2]u64;
         previous[0] = old_policy; previous[1] = old_priority;
+        if (uaccess.put[[2]u64](out, ?previous) == 0) { ret e(abi.E_FAULT); }
     }
     apply_scheduling(t, params[0], params[1], params[2], params[3], params[4], params[5]);
     if (process_call != 0 && t == owner) { proc.update_process_scope(owner); }
@@ -2233,8 +2294,8 @@ fun sys_posix_poll(records: u64, count: u64, timeout: u64, mask: u64) u64 {
     if (count != 0 && ok(records, count * 24, 1) == 0) { ret e(abi.E_FAULT); }
     var until: u64 = 0;
     if (timeout != 0) {
-        if (ok(timeout, 16, 0) == 0) { ret e(abi.E_FAULT); }
-        val ts: *abi.Timespec = timeout::*abi.Timespec;
+        var ts: abi.Timespec;
+        if (uaccess.get[abi.Timespec](timeout, ?ts) == 0) { ret e(abi.E_FAULT); }
         if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
         val duration: u64 = ts.sec * apic.HZ + (ts.nsec * apic.HZ + 999999999) / 1000000000;
         if (duration > 0xFFFFFFFFFFFFFFFF - proc.uptime_ticks()) { ret e(abi.E_INVAL); }
@@ -2243,27 +2304,31 @@ fun sys_posix_poll(records: u64, count: u64, timeout: u64, mask: u64) u64 {
     val t: *proc.Proc = proc.current_thread();
     val old_mask: u64 = t.sig_mask;
     if (mask != 0) {
-        if (ok(mask, 8, 0) == 0) { ret e(abi.E_FAULT); }
-        t.sig_mask = @(mask::*u64) & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
+        var supplied: u64;
+        if (uaccess.get[u64](mask, ?supplied) == 0) { ret e(abi.E_FAULT); }
+        t.sig_mask = supplied & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP));
     }
     var result: u64 = 0;
     for {
         if (count != 0 && ok(records, count * 24, 1) == 0) { result = e(abi.E_FAULT); brk; }
         net.poll();
-        val entries: *u64 = records::*u64;
         var index: u64 = 0; var ready: u64 = 0;
         for (index < count) {
-            val fd: u64 = entries[index * 3];
+            var entry: [2]u64;
+            val at: u64 = records + index * 24;
+            if (uaccess.get[[2]u64](at, ?entry) == 0) { result = e(abi.E_FAULT); brk; }
+            val fd: u64 = entry[0];
             var events: u64 = 0;
             if (fd::i64 >= 0) {
                 val h: *file.Handle = handle(fd);
                 if (h == nil) { events = 0x10; }
-                or { events = queue.readiness(h) & (entries[index * 3 + 1] | abi.EV_ERROR | abi.EV_HANGUP); }
+                or { events = queue.readiness(h) & (entry[1] | abi.EV_ERROR | abi.EV_HANGUP); }
             }
-            entries[index * 3 + 2] = events;
+            if (uaccess.write_word(at + 16, events) == 0) { result = e(abi.E_FAULT); brk; }
             if (events != 0) { ready = ready + 1; }
             index = index + 1;
         }
+        if (abi.is_err(result) != 0) { brk; }
         if (ready != 0) { result = ready; brk; }
         if (proc.interrupted(cur()) != 0) { result = e(abi.E_INTR); brk; }
         if (timeout != 0 && proc.uptime_ticks() >= until) { brk; }
@@ -2295,12 +2360,11 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
             var data: [13]u64;
             if (c == 1 || c == 2) {
                 if (ok(d, 104, (c == 2)::u8) == 0) { ret e(abi.E_FAULT); }
-                if (c == 1) { mem.copy((?data[0])::u64, d, 104); }
+                if (c == 1 && uaccess.get[[13]u64](d, ?data) == 0) { ret e(abi.E_FAULT); }
             }
             val result: u64 = sysv_shm.control(b, c, ?data[0]);
             if (abi.is_err(result) == 0 && c == 2) {
-                if (ok(d, 104, 1) == 0) { ret e(abi.E_FAULT); }
-                mem.copy(d, (?data[0])::u64, 104);
+                if (uaccess.put[[13]u64](d, ?data) == 0) { ret e(abi.E_FAULT); }
             }
             ret result;
         }
@@ -2308,14 +2372,15 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
     }
     if (op == 19) {
         if (ok(a, 260, 1) == 0) { ret e(abi.E_FAULT); }
-        mem.fill(a, 0, 260);
+        var names: [260]u8;
         val release: *u8 = $project.version;
         var count: u64 = 0;
         for (release[count] != 0 && count < 64) { count = count + 1; }
-        mem.copy(a, "MachOS"::u64, 6);
-        mem.copy(a + 65, release::u64, count);
-        mem.copy(a + 130, "Mach kernel"::u64, 11);
-        mem.copy(a + 195, "x86_64"::u64, 6);
+        mem.copy((?names[0])::u64, "MachOS"::u64, 6);
+        mem.copy((?names[0])::u64 + 65, release::u64, count);
+        mem.copy((?names[0])::u64 + 130, "Mach kernel"::u64, 11);
+        mem.copy((?names[0])::u64 + 195, "x86_64"::u64, 6);
+        if (uaccess.put[[260]u8](a, ?names) == 0) { ret e(abi.E_FAULT); }
         ret 0;
     }
     if (op == 18) {
@@ -2340,15 +2405,15 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
         if (a == 0 || a >= abi.NSIG || a == abi.SIGKILL || a == abi.SIGSTOP) { ret e(abi.E_INVAL); }
         var supplied: [5]u64;
         if (b != 0) {
-            if (ok(b, 40, 0) == 0) { ret e(abi.E_FAULT); }
-            mem.copy((?supplied[0])::u64, b, 40);
+            if (uaccess.get[[5]u64](b, ?supplied) == 0) { ret e(abi.E_FAULT); }
             if (supplied[0] >= vmm.USER_END || supplied[3] >= vmm.USER_END || supplied[4] >= vmm.USER_END) { ret e(abi.E_FAULT); }
             if ((supplied[2] & ~0xDC000007u64) != 0) { ret e(abi.E_INVAL); }
         }
         if (c != 0) {
             if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
-            val old: *u64 = c::*u64;
+            var old: [5]u64;
             old[0] = p.sig_handler[a]; old[1] = p.sig_hmask[a]; old[2] = p.sig_flags[a]; old[3] = p.restorer; old[4] = p.sig_dispatch[a];
+            if (uaccess.put[[5]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
         }
         if (b != 0) {
             p.sig_handler[a] = supplied[0]; p.sig_hmask[a] = supplied[1]; p.sig_flags[a] = supplied[2];
@@ -2366,8 +2431,8 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
         if (c != 0 && ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
         var until: u64 = 0;
         if (b != 0) {
-            if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
-            val ts: *abi.Timespec = b::*abi.Timespec;
+            var ts: abi.Timespec;
+            if (uaccess.get[abi.Timespec](b, ?ts) == 0) { ret e(abi.E_FAULT); }
             if (ts.sec::i64 < 0 || ts.nsec >= 1000000000 || ts.sec > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
             until = proc.uptime_ticks() + ts.sec * apic.HZ + (ts.nsec + 1000000000 / apic.HZ - 1) / (1000000000 / apic.HZ);
         }
@@ -2383,8 +2448,9 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
                 } or { proc.consume_signal(p, sig); }
                 if (c != 0) {
                     if (ok(c, 40, 1) == 0) { ret e(abi.E_FAULT); }
-                    val info: *u64 = c::*u64;
+                    var info: [5]u64;
                     info[0] = sig; info[1] = source.sig_sender[sig]; info[2] = source.sig_uid[sig]; info[3] = source.sig_value[sig]; info[4] = source.sig_code[sig];
+                    if (uaccess.put[[5]u64](c, ?info) == 0) { ret e(abi.E_FAULT); }
                 }
                 ret sig;
             }
@@ -2424,17 +2490,17 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
     if (op == 6) { # sigaltstack: input/output = address, size, flags
         var supplied: [3]u64;
         if (a != 0) {
-            if (ok(a, 24, 0) == 0) { ret e(abi.E_FAULT); }
-            mem.copy((?supplied[0])::u64, a, 24);
+            if (uaccess.get[[3]u64](a, ?supplied) == 0) { ret e(abi.E_FAULT); }
             if (t.sig_alt_onstack != 0) { ret e(abi.E_PERM); }
             if ((supplied[2] & ~2u64) != 0) { ret e(abi.E_INVAL); }
             if ((supplied[2] & 2) == 0 && (supplied[1] < 2048 || ok(supplied[0], supplied[1], 1) == 0)) { ret e(abi.E_NOMEM); }
         }
         if (b != 0) {
             if (ok(b, 24, 1) == 0) { ret e(abi.E_FAULT); }
-            val old: *u64 = b::*u64; old[0] = t.sig_alt_address; old[1] = t.sig_alt_size;
+            var old: [3]u64; old[0] = t.sig_alt_address; old[1] = t.sig_alt_size;
             old[2] = t.sig_alt_onstack::u64;
             if (t.sig_alt_size == 0) { old[2] = 2; }
+            if (uaccess.put[[3]u64](b, ?old) == 0) { ret e(abi.E_FAULT); }
         }
         if (a != 0 && (supplied[2] & 2) == 0) { t.sig_alt_address = supplied[0]; t.sig_alt_size = supplied[1]; }
         if (a != 0 && (supplied[2] & 2) != 0) { t.sig_alt_size = 0; }
@@ -2450,17 +2516,17 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
         }
         var supplied: [4]u64;
         if (b != 0) {
-            if (ok(b, 32, 0) == 0) { ret e(abi.E_FAULT); }
-            mem.copy((?supplied[0])::u64, b, 32);
+            if (uaccess.get[[4]u64](b, ?supplied) == 0) { ret e(abi.E_FAULT); }
             if (supplied[1] >= 1000000 || supplied[3] >= 1000000 || supplied[0] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2 || supplied[2] > 0xFFFFFFFFFFFFFFFF / apic.HZ - 2) { ret e(abi.E_INVAL); }
         }
         if (c != 0) {
             if (ok(c, 32, 1) == 0) { ret e(abi.E_FAULT); }
             var left: u64 = 0;
             if (deadline > now) { left = deadline - now; }
-            val old: *u64 = c::*u64;
+            var old: [4]u64;
             old[0] = interval / apic.HZ; old[1] = (interval % apic.HZ) * (1000000 / apic.HZ);
             old[2] = left / apic.HZ; old[3] = (left % apic.HZ) * (1000000 / apic.HZ);
+            if (uaccess.put[[4]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
         }
         if (b != 0) {
             interval = supplied[0] * apic.HZ + (supplied[1] * apic.HZ + 999999) / 1000000;
@@ -2491,8 +2557,8 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
     if (op == 10) { # clock_settime
         if (a != abi.CLOCK_REALTIME) { ret e(abi.E_INVAL); }
         if (p.euid != 0) { ret e(abi.E_PERM); }
-        if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
-        val ts: *abi.Timespec = b::*abi.Timespec;
+        var ts: abi.Timespec;
+        if (uaccess.get[abi.Timespec](b, ?ts) == 0) { ret e(abi.E_FAULT); }
         val sec: u64 = ts.sec; val ns: u64 = ts.nsec;
         if (sec::i64 < 0 || ns >= 1000000000 || sec > (0xFFFFFFFFFFFFFFFF - ns) / 1000000000) { ret e(abi.E_INVAL); }
         clock.set_ns(sec * 1000000000 + ns);
@@ -2502,7 +2568,7 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
         if (a > 1 || b > 1) { ret e(abi.E_INVAL); }
         if (ok(c, 16, 0) == 0 || (d != 0 && ok(d, 16, 1) == 0)) { ret e(abi.E_FAULT); }
         var supplied: abi.Timespec;
-        mem.copy((?supplied)::u64, c, 16);
+        if (uaccess.get[abi.Timespec](c, ?supplied) == 0) { ret e(abi.E_FAULT); }
         if (supplied.sec::i64 < 0 || supplied.nsec >= 1000000000 || supplied.sec > (0xFFFFFFFFFFFFFFFF - supplied.nsec) / 1000000000) { ret e(abi.E_INVAL); }
         var deadline: u64 = supplied.sec * 1000000000 + supplied.nsec;
         if (b == 0) {
@@ -2532,8 +2598,9 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
             if (proc.interrupted(p) != 0) {
                 if (b == 0 && d != 0) {
                     if (ok(d, 16, 1) == 0) { ret e(abi.E_FAULT); }
-                    val left: *abi.Timespec = d::*abi.Timespec;
+                    var left: abi.Timespec;
                     left.sec = remaining / 1000000000; left.nsec = remaining % 1000000000;
+                    if (uaccess.put[abi.Timespec](d, ?left) == 0) { ret e(abi.E_FAULT); }
                 }
                 ret e(abi.E_INTR);
             }
@@ -2542,9 +2609,10 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
     }
     if (op == 12) { # times(): measured process and reaped-child CPU ticks
         if (ok(a, 32, 1) == 0) { ret e(abi.E_FAULT); }
-        val output: *u64 = a::*u64;
+        var output: [4]u64;
         output[0] = p.user_ticks; output[1] = p.system_ticks;
         output[2] = p.child_user_ticks; output[3] = p.child_system_ticks;
+        if (uaccess.put[[4]u64](a, ?output) == 0) { ret e(abi.E_FAULT); }
         ret proc.uptime_ticks();
     }
     if (op == 13) { ret mmap.sync(p, a, b, c); }
@@ -2556,14 +2624,14 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
         if (a == 3) { old_soft = p.data_soft; old_hard = p.data_hard; }
         var limits: [2]u64;
         if (b != 0) {
-            if (ok(b, 16, 0) == 0) { ret e(abi.E_FAULT); }
-            mem.copy((?limits[0])::u64, b, 16);
+            if (uaccess.get[[2]u64](b, ?limits) == 0) { ret e(abi.E_FAULT); }
             if (limits[0] > limits[1]) { ret e(abi.E_INVAL); }
             if ((a == 0 && limits[1] > abi.MAX_HANDLES) || (limits[1] > old_hard && p.euid != 0)) { ret e(abi.E_PERM); }
         }
         if (c != 0) {
             if (ok(c, 16, 1) == 0) { ret e(abi.E_FAULT); }
-            val old: *u64 = c::*u64; old[0] = old_soft; old[1] = old_hard;
+            var old: [2]u64; old[0] = old_soft; old[1] = old_hard;
+            if (uaccess.put[[2]u64](c, ?old) == 0) { ret e(abi.E_FAULT); }
         }
         if (b != 0) {
             if (a == 0) { p.nofile_soft = limits[0]; p.nofile_hard = limits[1]; }
@@ -2578,8 +2646,8 @@ fun sys_posix_signal(op: u64, a: u64, b: u64, c: u64, d: u64) u64 {
 
 fun sys_stack_bounds(low: u64, high: u64) u64 {
     if (ok(low, 8, 1) == 0 || ok(high, 8, 1) == 0) { ret e(abi.E_FAULT); }
-    @(low::*u64) = exec.STACK_TOP - exec.STACK_RESERVE;
-    @(high::*u64) = exec.STACK_TOP;
+    if (uaccess.write_word(low, exec.STACK_TOP - exec.STACK_RESERVE) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.write_word(high, exec.STACK_TOP) == 0) { ret e(abi.E_FAULT); }
     ret 0;
 }
 
@@ -2593,7 +2661,7 @@ fun sys_readdir_long(fd: u64, index: u64, out: u64) u64 {
     if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
     val c: *vfs.Node = vfs.nth_child(f.node, index);
     if (c == nil) { ret 0; }
-    val en: *abi.LongEntry = out::*abi.LongEntry;
+    var en: abi.LongEntry;
     en.kind = c.kind;
     en.size = c.size;
     en.mtime = vfs.mtime_of(c);
@@ -2602,11 +2670,12 @@ fun sys_readdir_long(fd: u64, index: u64, out: u64) u64 {
     en.gid = c.gid;
     en.name_len = c.name_len;
     mem.copy((?en.name[0])::u64, (?c.name[0])::u64, c.name_len);
+    if (uaccess.put[abi.LongEntry](out, ?en) == 0) { ret e(abi.E_FAULT); }
     if (sequential != 0) {
-        f.offset = f.offset + 1;
         var inode: u64 = c.ino;
         if (inode == 0) { inode = index + 1; }
-        @((out + $size_of(abi.LongEntry)::u64)::*u64) = inode;
+        if (uaccess.write_word(out + $size_of(abi.LongEntry)::u64, inode) == 0) { ret e(abi.E_FAULT); }
+        f.offset = f.offset + 1;
     }
     ret 1;
 }
@@ -2621,20 +2690,18 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
         if (h == nil) { ret e(abi.E_BADF); }
         if (c == 0) { ret 0; }
         if (ok(b, c, 1) == 0) { ret e(abi.E_FAULT); }
-        if (proc.current_thread().io_handle != 0) { ret buffered_io(h, b, c, 0); }
-        ret file.read(h, b, c);
+        ret buffered_io(h, b, c, 0);
     }
     if (n == abi.WRITE) {
         val h: *file.Handle = handle(a);
         if (h == nil) { ret e(abi.E_BADF); }
         if (h.kind == file.LOCAL_SOCKET && h.local.kind == abi.SOCK_DGRAM && c > local.CAPACITY / 2) { ret e(abi.E_MSGSIZE); }
         if (c == 0) {
-            if (h.kind == file.LOCAL_SOCKET) { ret file.write(h, b, 0); }
+            if (h.kind == file.LOCAL_SOCKET) { ret file.write(h, 0, 0); }
             ret 0;
         }
         if (ok(b, c, 0) == 0) { ret e(abi.E_FAULT); }
-        if (proc.current_thread().io_handle != 0) { ret buffered_io(h, b, c, 1); }
-        ret file.write(h, b, c);
+        ret buffered_io(h, b, c, 1);
     }
     if (n == abi.PUBLICATION_CAPABILITIES) {
         val f: *file.Handle = handle(a);
@@ -2730,7 +2797,14 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
             ret 0;
         }
         if (ok(a, b, 1) == 0) { ret e(abi.E_FAULT); }
-        ret kprint.read_log(a::*u8, b, c);
+        if (b == 0) { ret 0; }
+        var size: u64 = b;
+        if (size > kprint.LOG_MAX) { size = kprint.LOG_MAX; }
+        val buffer: u64 = transfer_buffer(size);
+        if (buffer == 0) { ret e(abi.E_NOMEM); }
+        val used: u64 = kprint.read_log(buffer::*u8, size, c);
+        if (uaccess.to_user(a, buffer, used) == 0) { ret e(abi.E_FAULT); }
+        ret used;
     }
     if (n == abi.MPROTECT) { ret mmap.mprotect(cur(), a, b, c); }
     if (n == abi.SETFG) {
@@ -2768,32 +2842,33 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
         if (a == 1) { ret semaphore.close(b); }
         if (a != 0 && a != 2) { ret e(abi.E_INVAL); }
         if (c > 255) { ret e(abi.E_NAMETOOLONG); }
-        if (ok(b, c, 0) == 0) { ret e(abi.E_FAULT); }
-        var name: [256]u8; mem.copy((?name[0])::u64, b, c);
+        var name: [256]u8;
+        if (uaccess.from_user((?name[0])::u64, b, c) == 0) { ret e(abi.E_FAULT); }
         if (a == 2) { ret semaphore.unlink(?name[0], c); }
-        if (ok(f5, 16, 0) == 0) { ret e(abi.E_FAULT); }
-        var attributes: [2]u64; mem.copy((?attributes[0])::u64, f5, 16);
+        var attributes: [2]u64;
+        if (uaccess.get[[2]u64](f5, ?attributes) == 0) { ret e(abi.E_FAULT); }
         ret semaphore.open(?name[0], c, d, attributes[0], attributes[1]);
     }
     if (n == abi.POSIX_TIMER) {
         # The records are fixed-size native values; never retain user pointers.
         if (a == 0) {
-            if (ok(c, 24, 0) == 0) { ret e(abi.E_FAULT); }
-            var event: [3]u64; mem.copy((?event[0])::u64, c, 24);
+            var event: [3]u64;
+            if (uaccess.get[[3]u64](c, ?event) == 0) { ret e(abi.E_FAULT); }
             ret timers.create(b, event[0], event[1], event[2]);
         }
         if (a == 1) {
             if (ok(c, 32, 0) == 0 || (d != 0 && ok(d, 32, 1) == 0)) { ret e(abi.E_FAULT); }
             var input: [4]u64; var output: [4]u64;
-            mem.copy((?input[0])::u64, c, 32);
+            if (uaccess.get[[4]u64](c, ?input) == 0) { ret e(abi.E_FAULT); }
             val r: u64 = timers.set(b, f5, ?input, ?output);
-            if (abi.is_err(r) == 0 && d != 0) { mem.copy(d, (?output[0])::u64, 32); }
+            if (abi.is_err(r) == 0 && d != 0 && uaccess.put[[4]u64](d, ?output) == 0) { ret e(abi.E_FAULT); }
             ret r;
         }
         if (a == 2) {
             if (ok(c, 32, 1) == 0) { ret e(abi.E_FAULT); }
             var output: [4]u64; val r: u64 = timers.get(b, ?output);
-            if (abi.is_err(r) == 0) { mem.copy(c, (?output[0])::u64, 32); } ret r;
+            if (abi.is_err(r) == 0 && uaccess.put[[4]u64](c, ?output) == 0) { ret e(abi.E_FAULT); }
+            ret r;
         }
         if (a == 3) { ret timers.remove(b); }
         if (a == 4) { ret timers.overrun(b); }
@@ -2819,12 +2894,11 @@ fun call(n: u64, a: u64, b: u64, c: u64, d: u64, f5: u64) u64 {
     if (n == abi.SHUTDOWN) { ret sys_shutdown(a, b); }
     if (n == abi.GETPEERNAME) { ret sys_getpeername(a, b); }
     if (n == abi.THREAD_SPAWN_ATTR) {
-        if (ok(a, 72, 0) == 0) { ret e(abi.E_FAULT); }
-        var attrs: [13]u64; mem.copy((?attrs[0])::u64, a, 72);
+        var attrs: [13]u64;
+        if (uaccess.from_user((?attrs[0])::u64, a, 72) == 0) { ret e(abi.E_FAULT); }
         if ((attrs[4] & ~31u64) != 0) { ret e(abi.E_INVAL); }
         if ((attrs[4] & 8) != 0) {
-            if (ok(a, 104, 0) == 0) { ret e(abi.E_FAULT); }
-            mem.copy((?attrs[9])::u64, a + 72, 32);
+            if (uaccess.from_user((?attrs[9])::u64, a + 72, 32) == 0) { ret e(abi.E_FAULT); }
         }
         if ((attrs[4] & 1) != 0) {
             if (valid_scheduling(attrs[5], attrs[6], attrs[9], attrs[10], attrs[11], attrs[12]) == 0) { ret e(abi.E_INVAL); }
@@ -2937,12 +3011,9 @@ fun syscall_body(f: *idt.Frame) {
     pin_call(f.rax, f.rdi);
     frame = f;
     vfs.set_cred(cur().euid, cur().egid);
-    # user memory is reachable (SMAP) only while the call runs; every user
-    # pointer it uses has been checked with ok() first
-    val smap: u8 = cpu.has_smap();
-    if (smap != 0) { cpu.stac(); }
     val number: u64 = f.rax;
     f.rax = call(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+    if (cpu.access_open() != 0) { kprint.panic("SMAP access open after syscall\0"); }
     val thread: *proc.Proc = proc.current_thread();
     thread.restart_pending = 0;
     if (f.rax == e(abi.E_INTR) && restartable_call(number, f.rdi, f.rdx, f.r8) != 0) {
@@ -2950,7 +3021,6 @@ fun syscall_body(f: *idt.Frame) {
     }
     cleanup_thread(proc.current_thread());
     if (filesystem != 0) { fs_lock.release(); }
-    if (smap != 0) { cpu.clac(); }
     vfs.set_cred(0, 0); # the kernel itself looks things up as root
     # the scheduler syncs whenever the cpu idles; a busy system syncs here
     val now: u64 = proc.uptime_ticks();

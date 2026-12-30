@@ -1,0 +1,65 @@
+# Access the current process's user addresses only while copying. Validation
+# can fault in file pages, break COW or drop the kernel lock. Finish it before
+# opening SMAP, and check again after any operation that can block.
+use cpu: machos.arch.x86_64.cpu;
+use mem: machos.kern.mem;
+use mmap: machos.kern.mmap;
+use proc: machos.kern.proc;
+use vmm: machos.mm.vmm;
+
+pub fun check(va: u64, n: u64, write: u8) u8 {
+    if (n == 0) { ret 1; }
+    if (va >= vmm.USER_END || n > vmm.USER_END - va) { ret 0; }
+    val p: *proc.Proc = proc.current();
+    if (write != 0 && mmap.denies_write(p, va, n) != 0) { ret 0; }
+    mmap.touch(p, va, n, write);
+    ret vmm.user_ok(p.pml4, va, n, write);
+}
+
+fun copy(dst: u64, src: u64, n: u64) {
+    val smap: u8 = cpu.has_smap();
+    if (smap != 0) { cpu.stac(); }
+    mem.copy(dst, src, n);
+    if (smap != 0) { cpu.clac(); }
+}
+
+pub fun from_user(dst: u64, src: u64, n: u64) u8 {
+    if (check(src, n, 0) == 0) { ret 0; }
+    copy(dst, src, n);
+    ret 1;
+}
+
+pub fun to_user(dst: u64, src: u64, n: u64) u8 {
+    if (check(dst, n, 1) == 0) { ret 0; }
+    copy(dst, src, n);
+    ret 1;
+}
+
+pub fun get[T](src: u64, dst: *T) u8 {
+    ret from_user(dst::u64, src, $size_of(T)::u64);
+}
+
+pub fun put[T](dst: u64, src: *T) u8 {
+    ret to_user(dst, src::u64, $size_of(T)::u64);
+}
+
+# Futex comparisons and thread completion need single word loads and stores.
+pub fun read_word(addr: u64, bytes: u64, out: *u64) u8 {
+    if (bytes != 4 && bytes != 8) { ret 0; }
+    if (check(addr, bytes, 0) == 0) { ret 0; }
+    val smap: u8 = cpu.has_smap();
+    if (smap != 0) { cpu.stac(); }
+    if (bytes == 4) { @out = (@(addr::*u32))::u64; }
+    or { @out = @(addr::*u64); }
+    if (smap != 0) { cpu.clac(); }
+    ret 1;
+}
+
+pub fun write_word(addr: u64, value: u64) u8 {
+    if (check(addr, 8, 1) == 0) { ret 0; }
+    val smap: u8 = cpu.has_smap();
+    if (smap != 0) { cpu.stac(); }
+    @(addr::*u64) = value;
+    if (smap != 0) { cpu.clac(); }
+    ret 1;
+}
