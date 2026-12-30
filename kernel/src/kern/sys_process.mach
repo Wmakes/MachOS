@@ -1,0 +1,600 @@
+use sysv_shm: machos.kern.sysv_shm;
+use record_locks: machos.kern.record_locks;
+use events: machos.kern.events;
+use abi:    sdk.abi;
+use idt:    machos.arch.x86_64.idt;
+use vmm:    machos.mm.vmm;
+use heap:   machos.mm.heap;
+use mem:    machos.kern.mem;
+use proc:   machos.kern.proc;
+use exec:   machos.kern.exec;
+use path:   machos.fs.path;
+use vfs:    machos.fs.vfs;
+use file:   machos.fs.file;
+use timers: machos.kern.timers;
+use semaphore: machos.kern.semaphore;
+use cpu:    machos.arch.x86_64.cpu;
+use mmap:   machos.kern.mmap;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_common.user_path;
+use machos.kern.sys_common.find_node;
+use machos.kern.sys_common.frame;
+
+val ARGS_MAX: u64 = 65536;
+val ENV_MAX: u64 = 65536;
+
+fun set_name(p: *proc.Proc, full: *u8, n: u64) {
+    val b: u64 = path.base_index(full, n);
+    var k: u64 = n - b;
+    if (k > 31) { k = 31; }
+    mem.copy((?p.name[0])::u64, (?full[b])::u64, k);
+    p.name_len = k;
+    mem.copy((?p.exe_path[0])::u64, full::u64, n);
+    p.exe_path[n] = 0;
+    p.exe_len = n;
+    events.begin("start \0");
+    events.dec(p.pid);
+    events.char(32);
+    events.textn(?p.name[0], k);
+    events.end();
+}
+
+# create a process running `nd`. hs[i] (a Handle, or 0 for closed) becomes
+# its fd i. returns the pid or an error
+fun spawn(parent: *proc.Proc, nd: *vfs.Node, full: *u8, full_len: u64,
+          args: u64, args_len: u64, env: u64, env_len: u64, hs: *[256]u64, group: u64) u64 {
+    if (nd.kind != abi.KIND_FILE || vfs.allowed(nd, abi.X_OK) == 0) { ret e(abi.E_ACCES); }
+    val c: *proc.Proc = proc.alloc();
+    if (c == nil) { ret e(abi.E_AGAIN); }
+    c.umask = 0x12; # 022
+    if (parent != nil) {
+        c.affinity = proc.current_thread().affinity;
+        c.uid = parent.uid;
+        c.gid = parent.gid;
+        c.euid = parent.euid;
+        c.egid = parent.egid;
+        c.umask = parent.umask;
+        c.nofile_soft = parent.nofile_soft; c.nofile_hard = parent.nofile_hard;
+        c.memlock_soft = parent.memlock_soft; c.memlock_hard = parent.memlock_hard;
+        c.data_soft = parent.data_soft; c.data_hard = parent.data_hard;
+        c.virtual_soft = parent.virtual_soft; c.virtual_hard = parent.virtual_hard;
+        c.ppid = parent.pid;
+        mem.copy((?c.cwd[0])::u64, (?parent.cwd[0])::u64, parent.cwd_len);
+        c.cwd_len = parent.cwd_len;
+    } or {
+        c.cwd[0] = 47;
+        c.cwd_len = 1;
+    }
+    if (parent != nil) {
+        c.session = parent.session;
+        c.sig_mask = parent.sig_mask;
+        # ignored signals stay ignored in the new program (like fork + exec)
+        var sg: u64 = 0;
+        for (sg < abi.NSIG) {
+            if (parent.sig_handler[sg] == abi.SIG_IGN) { c.sig_handler[sg] = abi.SIG_IGN; }
+            sg = sg + 1;
+        }
+    } or {
+        c.session = c.pid;
+    }
+    if (group == abi.NEW_SESSION) { c.session = c.pid; c.group = c.pid; }
+    or (group == abi.NEW_GROUP) { c.group = c.pid; }
+    or (group == 0 && parent != nil) { c.group = parent.group; }
+    or (group == 0) { c.group = c.pid; }
+    or { c.group = group; }
+    set_name(c, full, full_len);
+
+    var st: exec.Start;
+    val r: u64 = exec.load(c, nd, full, full_len, args, args_len, env, env_len, ?st);
+    if (abi.is_err(r) != 0) {
+        vmm.free_space(c.pml4);
+        proc.reap(c);
+        ret r;
+    }
+    setid(c, nd);
+    proc.start(c, st.entry, st.rsp, st.argc, st.argv, st.envp);
+    var i: u64 = 0;
+    for (i < abi.MAX_HANDLES) {
+        val h: *file.Handle = (@hs)[i]::*file.Handle;
+        if (h != nil) { c.handles[i] = file.dup(h)::u64; }
+        i = i + 1;
+    }
+    ret c.pid;
+}
+
+fun env_add(buf: *u8, at: u64, s: *u8) u64 {
+    val n: u64 = mem.cstrlen(s);
+    mem.copy((?buf[at])::u64, s::u64, n + 1);
+    ret at + n + 1;
+}
+
+# start pid 1 from `p` with the console as its handles 0-2; in rescue mode
+# it gets "rescue" as its argument
+pub fun spawn_init(p: *u8, rescue: u8) u64 {
+    val n: u64 = mem.cstrlen(p);
+    val nd: *vfs.Node = vfs.lookup(p, n);
+    if (nd == nil) { ret e(abi.E_NOENT); }
+    val con: *vfs.Node = vfs.lookup("/dev/console\0", 12);
+    if (con == nil) { ret e(abi.E_NOENT); }
+    val h: *file.Handle = file.open_node(con, abi.O_READ | abi.O_WRITE);
+    if (h == nil) { ret e(abi.E_NOMEM); }
+    var hs: [256]u64;
+    mem.fill((?hs[0])::u64, 0, $size_of([256]u64)::u64);
+    hs[0] = h::u64;
+    hs[1] = h::u64;
+    hs[2] = h::u64;
+    # the first environment. built piece by piece: mach does not keep a
+    # string literal's bytes after an embedded NUL
+    var env: [64]u8;
+    var el: u64 = 0;
+    el = env_add(?env[0], el, "PATH=/bin\0");
+    el = env_add(?env[0], el, "HOME=/\0");
+    el = env_add(?env[0], el, "TERM=machos\0");
+    var args: [32]u8;
+    var al: u64 = env_add(?args[0], 0, p);
+    if (rescue != 0) { al = env_add(?args[0], al, "rescue\0"); }
+    val pid: u64 = spawn(nil, nd, p, n, (?args[0])::u64, al, (?env[0])::u64, el, ?hs, 0);
+    file.close(h); # the child holds its own references now
+    ret pid;
+}
+
+pub fun sys_spawn(pva: u64, plen: u64, ava: u64, alen: u64, sva: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    val fr: u64 = find_node(?full[0], n, ?nd);
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.kind == abi.KIND_DIR) { ret e(abi.E_ISDIR); }
+    if (alen > ARGS_MAX) { ret e(abi.E_INVAL); }
+    if (ok(ava, alen, 0) == 0) { ret e(abi.E_FAULT); }
+
+    val p: *proc.Proc = cur();
+    # Snapshot pointer-bearing user metadata before validating its fields.
+    var supplied: abi.Spawn;
+    if (uaccess.get[abi.Spawn](sva, ?supplied) == 0) { ret e(abi.E_FAULT); }
+    val sp: *abi.Spawn = ?supplied;
+    val env_len: u64 = sp.env_len;
+    if (env_len > ENV_MAX) { ret e(abi.E_INVAL); }
+    if (env_len > 0 && ok(sp.env::u64, env_len, 0) == 0) { ret e(abi.E_FAULT); }
+    var hs: [256]u64;
+    val group: u64 = sp.group;
+    var i: u64 = 0;
+    for (i < abi.MAX_HANDLES) {
+        hs[i] = 0;
+        if (sp.map_fds == 0 && (p.fdflags[i] & abi.FD_CLOEXEC::u8) == 0) { hs[i] = p.handles[i]; }
+        i = i + 1;
+    }
+    if (sp.map_fds != 0) {
+        i = 0;
+        for (i < abi.SPAWN_FDS) {
+            val idx: u64 = sp.handles[i];
+            if (idx < abi.MAX_HANDLES) { hs[i] = p.handles[idx]; }
+            i = i + 1;
+        }
+    }
+
+    # the args, NUL-terminated even if the caller forgot; none -> the path
+    var k: u64 = 0;
+    var kn: u64 = 0;
+    if (alen == 0) {
+        kn = n + 1;
+        k = heap.alloc(kn);
+        if (k == 0) { ret e(abi.E_NOMEM); }
+        mem.copy(k, (?full[0])::u64, n);
+    } or {
+        kn = alen + 1;
+        k = heap.alloc(kn);
+        if (k == 0) { ret e(abi.E_NOMEM); }
+        if (uaccess.from_user(k, ava, alen) == 0) { heap.free(k); ret e(abi.E_FAULT); }
+        if (@((k + alen - 1)::*u8) == 0) { kn = alen; }
+    }
+    @((k + kn - 1)::*u8) = 0;
+    # the environment, copied in; the last string must end in NUL
+    var ek: u64 = 0;
+    if (env_len > 0) {
+        ek = heap.alloc(env_len + 1);
+        if (ek == 0) {
+            heap.free(k);
+            ret e(abi.E_NOMEM);
+        }
+        if (uaccess.from_user(ek, sp.env::u64, env_len) == 0) {
+            heap.free(k);
+            heap.free(ek);
+            ret e(abi.E_FAULT);
+        }
+        @((ek + env_len)::*u8) = 0;
+    }
+    var el: u64 = env_len;
+    if (el > 0 && @((ek + el - 1)::*u8) != 0) { el = el + 1; }
+    val r: u64 = spawn(p, nd, ?full[0], n, k, kn, ek, el, ?hs, group);
+    heap.free(k);
+    heap.free(ek);
+    ret r;
+}
+
+# waitpid: pid > 0 that child, ANY_CHILD any. returns the pid (and the
+# status), 0 under WNOHANG while they all still run, or E_CHILD
+pub fun sys_wait(pid: u64, status: u64, flags: u64) u64 {
+    if (status != 0 && ok(status, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    val p: *proc.Proc = cur();
+    for {
+        if (status != 0 && ok(status, 8, 1) == 0) { ret e(abi.E_FAULT); }
+        var any: u8 = 0;
+        var i: u64 = 0;
+        for (i < proc.MAX) {
+            val c: *proc.Proc = proc.slot(i);
+            if (c.state != proc.FREE && c.ppid == p.pid && (pid == abi.ANY_CHILD || c.pid == pid || (pid == 0 && c.group == p.group) || (pid::i64 < -1 && c.group == 0 - pid))) {
+                any = 1;
+                if (c.state == proc.STOPPED && c.report_stop != 0 && (flags & abi.WUNTRACED) != 0) {
+                    c.report_stop = 0;
+                    if (status != 0 && uaccess.write_word(status, (c.stop_sig << 8) | 0x7F) == 0) { ret e(abi.E_FAULT); }
+                    ret c.pid;
+                }
+                if (c.state == proc.ZOMBIE) {
+                    val got: u64 = c.pid;
+                    p.child_user_ticks = p.child_user_ticks + c.user_ticks + c.child_user_ticks;
+                    p.child_system_ticks = p.child_system_ticks + c.system_ticks + c.child_system_ticks;
+                    if (status != 0 && uaccess.write_word(status, c.exit_code) == 0) { ret e(abi.E_FAULT); }
+                    proc.reap(c);
+                    ret got;
+                }
+            }
+            i = i + 1;
+        }
+        if (any == 0) { ret e(abi.E_CHILD); }
+        if ((flags & abi.WNOHANG) != 0) { ret 0; }
+        if (proc.interrupted(p) != 0) { ret e(abi.E_INTR); }
+        proc.sleep_on(p::u64);
+    }
+    ret 0;
+}
+
+pub fun sys_fork() u64 {
+    val p: *proc.Proc = cur();
+    val c: *proc.Proc = proc.alloc();
+    if (c == nil) { ret e(abi.E_AGAIN); }
+    vmm.free_space(c.pml4); # alloc's empty space is replaced by the copy
+    c.pml4 = vmm.fork_space(p.pml4);
+    cpu.set_cr3(p.pml4); # the parent's pages just turned read-only
+    if (c.pml4 == 0) {
+        proc.reap(c);
+        ret e(abi.E_NOMEM);
+    }
+    c.ppid = p.pid;
+    c.exe_len = p.exe_len;
+    mem.copy((?c.exe_path[0])::u64, (?p.exe_path[0])::u64, p.exe_len + 1);
+    c.affinity = proc.current_thread().affinity;
+    c.group = p.group;
+    c.session = p.session;
+    c.uid = p.uid;
+    c.gid = p.gid;
+    c.euid = p.euid;
+    c.egid = p.egid;
+    c.umask = p.umask;
+    c.nofile_soft = p.nofile_soft; c.nofile_hard = p.nofile_hard;
+    c.memlock_soft = p.memlock_soft; c.memlock_hard = p.memlock_hard;
+        c.data_soft = p.data_soft; c.data_hard = p.data_hard;
+        c.virtual_soft = p.virtual_soft; c.virtual_hard = p.virtual_hard; c.virtual_bytes = p.virtual_bytes;
+    c.sig_mask = proc.current_thread().sig_mask;
+    proc.inherit_scheduling(c, proc.current_thread());
+    c.restorer = p.restorer;
+    var sg: u64 = 0;
+    for (sg < abi.NSIG) {
+        c.sig_handler[sg] = p.sig_handler[sg];
+        c.sig_hmask[sg] = p.sig_hmask[sg];
+        c.sig_flags[sg] = p.sig_flags[sg]; c.sig_dispatch[sg] = p.sig_dispatch[sg];
+        sg = sg + 1;
+    }
+    c.brk = p.brk;
+    c.brk_base = p.brk_base;
+    c.mmap_next = p.mmap_next; c.fixed_maps = p.fixed_maps;
+    if (mmap.copy_regions(c, p) == 0) {
+        vmm.free_space(c.pml4);
+        proc.reap(c);
+        ret e(abi.E_NOMEM);
+    }
+    val sem_copy: u64 = semaphore.fork(p.pid, c.pid);
+    if (abi.is_err(sem_copy) != 0) {
+        vmm.free_space(c.pml4); proc.reap(c); ret sem_copy;
+    }
+    c.pages = p.pages;
+    mem.copy((?c.cwd[0])::u64, (?p.cwd[0])::u64, p.cwd_len);
+    c.cwd_len = p.cwd_len;
+    mem.copy((?c.name[0])::u64, (?p.name[0])::u64, p.name_len);
+    c.name_len = p.name_len;
+    var i: u64 = 0;
+    for (i < abi.MAX_HANDLES) {
+        if (p.handles[i] != 0) { c.handles[i] = file.dup(p.handles[i]::*file.Handle)::u64; }
+        c.fdflags[i] = p.fdflags[i];
+        i = i + 1;
+    }
+    c.fsbase = proc.current_thread().fsbase;
+    proc.start_copy(c, frame);
+    ret c.pid;
+}
+
+# copy user bytes in, NUL-terminating (one more byte when the last is not NUL)
+fun copy_in(va: u64, n: u64, out: *u64, out_len: *u64) u64 {
+    @out = 0;
+    @out_len = 0;
+    if (n == 0) { ret 0; }
+    if (ok(va, n, 0) == 0) { ret e(abi.E_FAULT); }
+    val k: u64 = heap.alloc(n + 1);
+    if (k == 0) { ret e(abi.E_NOMEM); }
+    if (uaccess.from_user(k, va, n) == 0) { heap.free(k); ret e(abi.E_FAULT); }
+    var kn: u64 = n;
+    if (@((k + n - 1)::*u8) != 0) {
+        @((k + n)::*u8) = 0;
+        kn = n + 1;
+    }
+    @out = k;
+    @out_len = kn;
+    ret 0;
+}
+
+# a set-user-id / set-group-id program runs as its file's owner / group
+# (not a #! script: its interpreter would carry the power)
+fun setid(p: *proc.Proc, nd: *vfs.Node) {
+    if ((nd.mode & (abi.S_ISUID | abi.S_ISGID)) == 0) { ret; }
+    var head: [2]u8;
+    if (vfs.read(nd, 0, (?head[0])::u64, 2) == 2 && head[0] == 35 && head[1] == 33) { ret; }
+    if ((nd.mode & abi.S_ISUID) != 0) { p.euid = nd.uid; }
+    if ((nd.mode & abi.S_ISGID) != 0) { p.egid = nd.gid; }
+}
+
+pub fun sys_execve(pva: u64, plen: u64, ava: u64, alen: u64, eva: u64) u64 {
+    val call_frame: *idt.Frame = frame;
+    # only the first thread may: the program replaced is the process's
+    if (proc.current_thread() != cur()) { ret e(abi.E_BUSY); }
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    val fr: u64 = find_node(?full[0], n, ?nd);
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.kind == abi.KIND_DIR) { ret e(abi.E_ISDIR); }
+    if (nd.kind != abi.KIND_FILE || vfs.allowed(nd, abi.X_OK) == 0) { ret e(abi.E_ACCES); }
+    if (alen > ARGS_MAX) { ret e(abi.E_INVAL); }
+    # the environment is NUL-separated strings ending in an empty one
+    var elen: u64 = 0;
+    if (eva != 0) {
+        # Stop at the first empty string without reading past a page boundary.
+        var chunk: [256]u8;
+        var previous_zero: u8 = 1;
+        for (elen < ENV_MAX) {
+            var size: u64 = 4096 - ((eva + elen) & 4095);
+            if (size > 256) { size = 256; }
+            if (size > ENV_MAX - elen) { size = ENV_MAX - elen; }
+            if (uaccess.from_user((?chunk[0])::u64, eva + elen, size) == 0) { ret e(abi.E_FAULT); }
+            var i: u64 = 0;
+            for (i < size) {
+                if (chunk[i] == 0 && previous_zero != 0) { brk; }
+                previous_zero = (chunk[i] == 0)::u8;
+                i = i + 1;
+            }
+            elen = elen + i;
+            if (i < size) { brk; }
+        }
+    }
+    var args: u64 = 0;
+    var args_len: u64 = 0;
+    var r: u64 = copy_in(ava, alen, ?args, ?args_len);
+    if (abi.is_err(r) != 0) { ret r; }
+    if (args_len == 0) { # no arguments: the path is argv[0]
+        args = heap.alloc(n + 1);
+        if (args == 0) { ret e(abi.E_NOMEM); }
+        mem.copy(args, (?full[0])::u64, n);
+        @((args + n)::*u8) = 0;
+        args_len = n + 1;
+    }
+    var env: u64 = 0;
+    var env_len: u64 = 0;
+    r = copy_in(eva, elen, ?env, ?env_len);
+    if (abi.is_err(r) != 0) {
+        heap.free(args);
+        ret r;
+    }
+
+    # load into a fresh address space; the old one stays until that worked
+    val p: *proc.Proc = cur();
+    val old: u64 = p.pml4;
+    val old_pages: u64 = p.pages;
+    val old_maps: *proc.Region = p.maps; val old_nmaps: u64 = p.nmaps; val old_maps_cap: u64 = p.maps_cap;
+    val old_brk: u64 = p.brk; val old_brk_base: u64 = p.brk_base; val old_mmap_next: u64 = p.mmap_next; val old_fixed_maps: u8 = p.fixed_maps; val old_virtual_bytes: u64 = p.virtual_bytes;
+    val fresh: u64 = vmm.new_space();
+    if (fresh == 0) {
+        heap.free(args);
+        heap.free(env);
+        ret e(abi.E_NOMEM);
+    }
+    nd.opens = nd.opens + 1;
+    proc.pause_siblings();
+    vfs.set_cred(p.euid, p.egid);
+    p.pml4 = fresh;
+    p.pages = 0;
+    p.maps = nil; p.maps_cap = 0; p.nmaps = 0; p.virtual_bytes = 0;
+    var st: exec.Start;
+    r = exec.load(p, nd, ?full[0], n, args, args_len, env, env_len, ?st);
+    heap.free(args);
+    heap.free(env);
+    if (abi.is_err(r) != 0) {
+        mmap.release_backings(p); heap.free(p.maps::u64);
+        p.maps = old_maps; p.maps_cap = old_maps_cap; p.nmaps = old_nmaps;
+        p.brk = old_brk; p.brk_base = old_brk_base; p.mmap_next = old_mmap_next; p.fixed_maps = old_fixed_maps; p.virtual_bytes = old_virtual_bytes;
+        p.pml4 = old;
+        p.pages = old_pages;
+        vmm.free_space(fresh);
+        vfs.release(nd);
+        proc.resume_siblings();
+        ret r;
+    }
+    mmap.release_regions(old_maps, old_nmaps); heap.free(old_maps::u64);
+    # the other threads ran in the old program: they end with it
+    proc.end_other_threads();
+    proc.remove_process_scope(proc.current_thread());
+    timers.clear(p.pid);
+    semaphore.clear(p.pid);
+    proc.current_thread().fsbase = 0;
+    cpu.wrmsr(0xC0000100, 0);
+    cpu.set_cr3(fresh);
+    vmm.free_space(old);
+    sysv_shm.collect();
+    set_name(p, ?full[0], n);
+    setid(p, nd);
+    vfs.release(nd);
+    var i: u64 = 0;
+    for (i < abi.MAX_HANDLES) {
+        if (p.handles[i] != 0 && (p.fdflags[i] & abi.FD_CLOEXEC::u8) != 0) {
+            val closing: *file.Handle = p.handles[i]::*file.Handle;
+            if (closing.kind == file.NODE) { record_locks.clear(p.pid, closing.node::u64); }
+            file.close(closing);
+            p.handles[i] = 0;
+            p.fdflags[i] = 0;
+        }
+        i = i + 1;
+    }
+    # caught signals go back to their defaults (the handlers are gone);
+    # ignored ones stay ignored
+    var sg: u64 = 0;
+    for (sg < abi.NSIG) {
+        if (p.sig_handler[sg] > 1) { p.sig_handler[sg] = abi.SIG_DFL; }
+        sg = sg + 1;
+    }
+    p.lock_future = 0;
+    proc.current_thread().sig_alt_address = 0;
+    proc.current_thread().sig_alt_size = 0;
+    proc.current_thread().sig_alt_onstack = 0;
+    p.alarm_at = 0;
+    # start over: the frame now returns into the new program
+    val f: *idt.Frame = call_frame;
+    mem.fill(f::u64, 0, 15 * 8); # r15 ... rax
+    f.rip = st.entry;
+    f.rsp = st.rsp;
+    f.rdi = st.argc;
+    f.rsi = st.argv;
+    f.rdx = st.envp;
+    f.rflags = 0x202;
+    val fpu: u64 = f::u64 - idt.FPU_AREA;
+    mem.fill(fpu, 0, idt.FPU_AREA);
+    @(fpu::*u16) = 0x037F;
+    @((fpu + 24)::*u32) = 0x1F80;
+    ret 0;
+}
+
+pub fun sys_setuid(uid: u64) u64 {
+    val p: *proc.Proc = cur();
+    if (p.euid == 0) {
+        p.uid = uid;
+        p.euid = uid;
+        ret 0;
+    }
+    if (uid == p.uid) {
+        p.euid = uid;
+        ret 0;
+    }
+    ret e(abi.E_PERM);
+}
+
+pub fun sys_setgid(gid: u64) u64 {
+    val p: *proc.Proc = cur();
+    if (p.euid == 0) {
+        p.gid = gid;
+        p.egid = gid;
+        ret 0;
+    }
+    if (gid == p.gid) {
+        p.egid = gid;
+        ret 0;
+    }
+    ret e(abi.E_PERM);
+}
+
+pub fun sys_procs(idx: u64, out: u64) u64 {
+    if (ok(out, $size_of(abi.ProcInfo)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var seen: u64 = 0;
+    var i: u64 = 0;
+    for (i < proc.MAX) {
+        val p: *proc.Proc = proc.slot(i);
+        if (p.state != proc.FREE && p.leader == nil) {
+            if (seen == idx) {
+                var pi: abi.ProcInfo;
+                pi.pid = p.pid;
+                pi.uid = p.uid;
+                pi.ppid = p.ppid;
+                pi.group = p.group;
+                pi.state = p.state;
+                pi.pages = p.pages;
+                pi.cpu_ticks = p.cpu_ticks;
+                pi.name_len = p.name_len;
+                mem.copy((?pi.name[0])::u64, (?p.name[0])::u64, p.name_len);
+                if (uaccess.put[abi.ProcInfo](out, ?pi) == 0) { ret e(abi.E_FAULT); }
+                ret 1;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+pub fun sys_setpgid(pid: u64, pgid: u64) u64 {
+    val me: *proc.Proc = cur();
+    var p: *proc.Proc = me;
+    if (pid != 0) {
+        p = proc.find(pid);
+        if (p == nil) { ret e(abi.E_SRCH); }
+        if (p != me && p.ppid != me.pid) { ret e(abi.E_PERM); }
+    }
+    var g: u64 = pgid;
+    if (g == 0) { g = p.pid; }
+    p.group = g;
+    ret 0;
+}
+
+pub fun sys_getpgid(pid: u64) u64 {
+    if (pid == 0) { ret cur().group; }
+    val p: *proc.Proc = proc.find(pid);
+    if (p == nil) { ret e(abi.E_SRCH); }
+    ret p.group;
+}
+
+pub fun sys_setsid() u64 {
+    val p: *proc.Proc = cur();
+    if (p.group == p.pid) { ret e(abi.E_PERM); } # a group leader cannot
+    p.session = p.pid;
+    p.group = p.pid;
+    ret p.pid;
+}
+
+pub fun sys_sbrk(n: u64) u64 {
+    val p: *proc.Proc = cur();
+    val old: u64 = p.brk;
+    if (n == 0) { ret old; }
+    val low: u64 = mmap.lowest(p);
+    if (low < mmap.GAP) { ret e(abi.E_NOMEM); }
+    val limit: u64 = low - mmap.GAP; # below automatic and fixed mappings
+    if (old > limit || n > limit - old) { ret e(abi.E_NOMEM); }
+    var va: u64 = (old + 4095) & ~4095::u64;
+    val first: u64 = va;
+    val end: u64 = old + n;
+    val rounded: u64 = (end + 4095) & ~4095u64;
+    if (mmap.data_budget(p, rounded - first, 0, 0) == 0) { ret e(abi.E_NOMEM); }
+    if (mmap.budget(p, rounded - first, 0) == 0) { ret e(abi.E_NOMEM); }
+    for (va < end) {
+        if (exec.map_user_page(p, va, vmm.W | vmm.NX) == 0) { mmap.rollback_direct(p, first, va); ret e(abi.E_NOMEM); }
+        va = va + 4096;
+    }
+    p.brk = end;
+    ret old;
+}
+
+pub fun sys_exepath(buf: u64, capacity: u64) u64 {
+    val p: *proc.Proc = cur();
+    if (capacity <= p.exe_len) { ret e(abi.E_RANGE); }
+    if (uaccess.to_user(buf, (?p.exe_path[0])::u64, p.exe_len + 1) == 0) { ret e(abi.E_FAULT); }
+    ret p.exe_len;
+}

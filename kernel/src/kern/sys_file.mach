@@ -1,0 +1,702 @@
+use record_locks: machos.kern.record_locks;
+use mqueue: machos.kern.mqueue;
+use events: machos.kern.events;
+use abi:    sdk.abi;
+use mem:    machos.kern.mem;
+use kprint: machos.kern.kprint;
+use proc:   machos.kern.proc;
+use pipe:   machos.kern.pipe;
+use path:   machos.fs.path;
+use vfs:    machos.fs.vfs;
+use file:   machos.fs.file;
+use mount:  machos.fs.mount;
+use parts:  machos.fs.parts;
+use dsk:    machos.dev.disk;
+use fs_lock: machos.kern.fs_lock;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.transfer_buffer;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+use machos.kern.sys_common.user_path;
+use machos.kern.sys_common.find_node;
+use machos.kern.sys_common.is_root;
+use machos.kern.sys_common.handle;
+use machos.kern.sys_common.install_from;
+use machos.kern.sys_common.install;
+
+pub fun buffered_io(h: *file.Handle, user: u64, length: u64, writing: u8) u64 {
+    var size: u64 = length;
+    if (size > 65536) { size = 65536; }
+    val buffer: u64 = transfer_buffer(size);
+    if (buffer == 0) { ret e(abi.E_NOMEM); }
+    # Streams and datagrams get one operation. Regular files and disks can
+    # transfer more than one buffer while the filesystem gate is held.
+    var done: u64 = 0;
+    for (done < length) {
+        var chunk: u64 = length - done;
+        if (chunk > size) { chunk = size; }
+        var count: u64 = 0;
+        if (writing != 0) {
+            if (uaccess.from_user(buffer, user + done, chunk) == 0) { ret e(abi.E_FAULT); }
+            count = file.write(h, buffer, chunk);
+        } or {
+            count = file.read(h, buffer, chunk);
+            if (abi.is_err(count) == 0 && uaccess.to_user(user + done, buffer, count) == 0) { ret e(abi.E_FAULT); }
+        }
+        if (abi.is_err(count) != 0) {
+            if (done != 0) { ret done; }
+            ret count;
+        }
+        done = done + count;
+        if (count < chunk || h.kind != file.NODE ||
+            (h.node.kind == abi.KIND_DEV && h.node.dev < vfs.DEV_DISK)) { brk; }
+    }
+    ret done;
+}
+
+# may the caller add or remove entries in `dir` (and, for removing `nd`
+# from a sticky directory, is it theirs)?
+fun may_change(dir: *vfs.Node, nd: *vfs.Node) u64 {
+    if (dir.fs == vfs.FS_ISO || (nd != nil && nd.fs == vfs.FS_ISO)) { ret e(abi.E_ROFS); }
+    if (vfs.allowed(dir, abi.W_OK | abi.X_OK) == 0) { ret e(abi.E_ACCES); }
+    if (nd != nil && (dir.mode & abi.S_ISVTX) != 0) {
+        val me: u64 = cur().euid;
+        if (me != 0 && me != nd.uid && me != dir.uid) { ret e(abi.E_PERM); }
+    }
+    ret 0;
+}
+
+pub fun sys_open(pva: u64, plen: u64, flags: u64, mode: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var f: u64 = flags;
+    if ((f & abi.O_METADATA) == 0 && (f & (abi.O_READ | abi.O_WRITE)) == 0) { f = f | abi.O_READ; }
+    if ((f & abi.O_METADATA) != 0) {
+        if ((f & (abi.O_CREATE | abi.O_TRUNC | abi.O_WRITE)) != 0) { ret e(abi.E_INVAL); }
+        f = f & ~abi.O_READ;
+    }
+    var nd: *vfs.Node = vfs.lookup_mode(?full[0], n, ((flags & abi.O_NOFOLLOW) == 0)::u8);
+    if (nd != nil && nd.kind == abi.KIND_LINK && (f & abi.O_METADATA) == 0) { ret e(abi.E_LOOP); }
+    if (nd != nil && (flags & (abi.O_CREATE | abi.O_EXCL)) == (abi.O_CREATE | abi.O_EXCL)) { ret e(abi.E_EXIST); }
+    if (nd != nil && (flags & abi.O_DIRECTORY) != 0 && nd.kind != abi.KIND_DIR) { ret e(abi.E_NOTDIR); }
+    if (nd == nil) {
+        if (vfs.was_looped() != 0) { ret e(abi.E_LOOP); }
+        if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+        if ((flags & abi.O_CREATE) == 0 || (flags & abi.O_DIRECTORY) != 0) { ret e(abi.E_NOENT); }
+        val dir: *vfs.Node = vfs.parent_dir(?full[0], n);
+        if (dir == nil) { ret e(abi.E_NOENT); }
+        val ch: u64 = may_change(dir, nil);
+        if (abi.is_err(ch) != 0) { ret ch; }
+        val b: u64 = path.base_index(?full[0], n);
+        val cr: u64 = vfs.create(dir, ?full[b], n - b, abi.KIND_FILE, mode & ~cur().umask & 0xFFF, ?nd);
+        if (abi.is_err(cr) != 0) { ret cr; }
+    } or {
+        if ((f & abi.O_WRITE) != 0) {
+            if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
+            if (nd.kind == abi.KIND_DEV) {
+                val b: *parts.Bdev = parts.get(nd.dev);
+                if (b != nil && parts.disk_of(b).optical != 0) { ret e(abi.E_ROFS); }
+            }
+        }
+        var want: u64 = 0;
+        if ((f & abi.O_METADATA_READ) != 0) { want = abi.R_OK; }
+        if ((f & abi.O_READ) != 0) { want = want | abi.R_OK; }
+        if ((f & abi.O_WRITE) != 0) { want = want | abi.W_OK; }
+        if (vfs.allowed(nd, want) == 0) { ret e(abi.E_ACCES); }
+    }
+    if (nd.kind == abi.KIND_DEV && (f & abi.O_READ) != 0) {
+        val b: *parts.Bdev = parts.get(nd.dev);
+        if (b != nil && parts.disk_of(b).optical != 0 && mount.busy(b) == 0) {
+            if (parts.refresh_optical(b) == 0) { ret e(abi.E_IO); }
+        }
+    }
+    if (nd.kind == abi.KIND_DIR && (f & abi.O_WRITE) != 0) { ret e(abi.E_ISDIR); }
+    if (nd.kind == abi.KIND_FILE && (f & abi.O_TRUNC) != 0 && (f & abi.O_WRITE) != 0) {
+        if (is_root() == 0) { vfs.set_attr(nd, nd.mode & ~(abi.S_ISUID | abi.S_ISGID), nd.uid, nd.gid); }
+        vfs.truncate(nd);
+    }
+    val h: *file.Handle = file.open_node(nd, f);
+    if (h == nil) { ret e(abi.E_NOMEM); }
+    val idx: u64 = install(h);
+    if (abi.is_err(idx) != 0) { file.close(h); }
+    or ((flags & abi.O_CLOEXEC) != 0) { cur().fdflags[idx] = abi.FD_CLOEXEC::u8; }
+    ret idx;
+}
+
+pub fun sys_close(h: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind == file.MQUEUE) {
+        var notification: *mqueue.Notification = f.offset::*mqueue.Notification;
+        for (notification != nil) { mqueue.cancel(f.queue::*mqueue.Queue, notification, cur().pid); notification = notification.next; }
+    }
+    if (f.kind == file.NODE) { record_locks.clear(cur().pid, f.node::u64); }
+    cur().handles[h] = 0;
+    cur().fdflags[h] = 0;
+    file.close(f);
+    ret 0;
+}
+
+pub fun sys_readdir(h: u64, idx: u64, out: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil || f.kind != file.NODE) { ret e(abi.E_BADF); }
+    if (f.node.kind != abi.KIND_DIR) { ret e(abi.E_NOTDIR); }
+    if (ok(out, $size_of(abi.Entry)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    val c: *vfs.Node = vfs.nth_child(f.node, idx);
+    if (c == nil) { ret 0; }
+    var en: abi.Entry;
+    en.kind = c.kind;
+    en.size = c.size;
+    en.mtime = vfs.mtime_of(c);
+    en.mode = c.mode;
+    en.uid = c.uid;
+    en.gid = c.gid;
+    en.name_len = c.name_len;
+    if (en.name_len > 59) { en.name_len = 59; }
+    mem.copy((?en.name[0])::u64, (?c.name[0])::u64, en.name_len);
+    if (uaccess.put[abi.Entry](out, ?en) == 0) { ret e(abi.E_FAULT); }
+    ret 1;
+}
+
+pub fun sys_stat(pva: u64, plen: u64, out: u64, flags: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    if (ok(out, $size_of(abi.Stat)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var nd: *vfs.Node = nil;
+    nd = vfs.lookup_mode(?full[0], n, ((flags & abi.O_NOFOLLOW) == 0)::u8);
+    var fr: u64 = 0;
+    if (nd == nil) { fr = e(abi.E_NOENT); if (vfs.was_looped() != 0) { fr = e(abi.E_LOOP); } if (vfs.was_denied() != 0) { fr = e(abi.E_ACCES); } }
+    if (abi.is_err(fr) != 0) { ret fr; }
+    var st: abi.Stat;
+    fill_stat(nd, ?st);
+    if (uaccess.put[abi.Stat](out, ?st) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+pub fun sys_readlink(pva: u64, plen: u64, buf: u64, capacity: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    val nd: *vfs.Node = vfs.lookup_mode(?full[0], n, 0);
+    if (nd == nil) {
+        if (vfs.was_looped() != 0) { ret e(abi.E_LOOP); }
+        if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+        ret e(abi.E_NOENT);
+    }
+    if (nd.kind != abi.KIND_LINK) { ret e(abi.E_INVAL); }
+    if (nd.size >= path.MAX) { ret e(abi.E_NAMETOOLONG); }
+    if (nd.size >= capacity) { ret e(abi.E_RANGE); }
+    if (ok(buf, nd.size + 1, 1) == 0) { ret e(abi.E_FAULT); }
+    val got: u64 = vfs.read(nd, 0, (?full[0])::u64, nd.size);
+    if (abi.is_err(got) != 0) { ret got; }
+    if (got != nd.size) { ret e(abi.E_IO); }
+    full[got] = 0;
+    if (uaccess.to_user(buf, (?full[0])::u64, got + 1) == 0) { ret e(abi.E_FAULT); }
+    ret got;
+}
+
+fun fill_stat(nd: *vfs.Node, st: *abi.Stat) {
+    st.sector = 0;
+    st.rdev = 0;
+    if (nd.kind == abi.KIND_DEV) {
+        st.rdev = nd.dev;
+        val bd: *parts.Bdev = parts.get(nd.dev);
+        if (bd != nil) { st.sector = dsk.disk(bd.disk).native; }
+    }
+    st.kind = nd.kind;
+    st.size = nd.size;
+    st.mtime = vfs.mtime_of(nd);
+    st.mode = nd.mode;
+    st.uid = nd.uid;
+    st.gid = nd.gid;
+    # which file: ext2 has inode numbers; elsewhere the node itself names it
+    # for as long as it is in the tree
+    st.dev = nd.fs + 1;
+    st.ino = nd::u64;
+    if (nd.fs == vfs.FS_EXT2) {
+        st.dev = nd.fsi::u64;
+        st.ino = nd.ino;
+    }
+    if (nd.fs == vfs.FS_ISO) { st.dev = nd.isofs::u64; }
+    st.nlink = 1;
+    if (nd.unlinked != 0) { st.nlink = 0; }
+}
+
+pub fun sys_mkdir(pva: u64, plen: u64, mode: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    if (vfs.lookup(?full[0], n) != nil) { ret e(abi.E_EXIST); }
+    if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+    val dir: *vfs.Node = vfs.parent_dir(?full[0], n);
+    if (dir == nil) { ret e(abi.E_NOENT); }
+    val ch: u64 = may_change(dir, nil);
+    if (abi.is_err(ch) != 0) { ret ch; }
+    val b: u64 = path.base_index(?full[0], n);
+    var made: *vfs.Node = nil;
+    ret vfs.create(dir, ?full[b], n - b, abi.KIND_DIR, mode & ~cur().umask & 0xFFF, ?made);
+}
+
+pub fun sys_remove(pva: u64, plen: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    nd = vfs.lookup_mode(?full[0], n, 0);
+    var fr: u64 = 0;
+    if (nd == nil) { fr = e(abi.E_NOENT); }
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.parent != nil) {
+        val ch: u64 = may_change(nd.parent, nd);
+        if (abi.is_err(ch) != 0) { ret ch; }
+    }
+    ret vfs.unlink(nd);
+}
+
+pub fun sys_chmod(pva: u64, plen: u64, mode: u64, nofollow: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    nd = vfs.lookup_mode(?full[0], n, (nofollow == 0)::u8);
+    var fr: u64 = 0;
+    if (nd == nil) { fr = e(abi.E_NOENT); }
+    if (nd != nil && nd.kind == abi.KIND_LINK) { ret e(abi.E_NOTSUP); }
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
+    if (is_root() == 0 && cur().euid != nd.uid) { ret e(abi.E_PERM); }
+    var permissions: u64 = mode & 0xFFF;
+    if (is_root() == 0 && cur().egid != nd.gid) { permissions = permissions & ~abi.S_ISGID; }
+    vfs.set_attr(nd, permissions, nd.uid, nd.gid);
+    ret 0;
+}
+
+pub fun sys_chown(pva: u64, plen: u64, uid: u64, gid: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    val fr: u64 = find_node(?full[0], n, ?nd);
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
+    if (is_root() == 0) { ret e(abi.E_PERM); }
+    var u: u64 = uid;
+    var g: u64 = gid;
+    if (u == abi.NO_ID) { u = nd.uid; }
+    if (g == abi.NO_ID) { g = nd.gid; }
+    # a new owner loses the set-id bits, as on every Unix
+    vfs.set_attr(nd, nd.mode & ~(abi.S_ISUID | abi.S_ISGID), u, g);
+    ret 0;
+}
+
+pub fun sys_access(pva: u64, plen: u64, want: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    val fr: u64 = find_node(?full[0], n, ?nd);
+    if (abi.is_err(fr) != 0) { ret fr; }
+    val p: *proc.Proc = cur();
+    if (vfs.allowed_as(nd, want & 7, p.uid, p.gid) == 0) { ret e(abi.E_ACCES); }
+    ret 0;
+}
+
+pub fun sys_rename(fva: u64, flen: u64, tva: u64, tlen: u64) u64 {
+    var from: [512]u8;
+    var to: [512]u8;
+    val fnl: u64 = user_path(fva, flen, ?from[0]);
+    if (abi.is_err(fnl) != 0) { ret fnl; }
+    val tnl: u64 = user_path(tva, tlen, ?to[0]);
+    if (abi.is_err(tnl) != 0) { ret tnl; }
+    var src: *vfs.Node = nil;
+    src = vfs.lookup_mode(?from[0], fnl, 0);
+    var fr: u64 = 0;
+    if (src == nil) { fr = e(abi.E_NOENT); }
+    if (abi.is_err(fr) != 0) { ret fr; }
+    val displaced: *vfs.Node = vfs.lookup_mode(?to[0], tnl, 0);
+    val dir: *vfs.Node = vfs.parent_dir(?to[0], tnl);
+    if (dir == nil) { ret e(abi.E_NOENT); }
+    if (src.parent != nil) {
+        val c1: u64 = may_change(src.parent, src);
+        if (abi.is_err(c1) != 0) { ret c1; }
+    }
+    val c2: u64 = may_change(dir, nil);
+    if (abi.is_err(c2) != 0) { ret c2; }
+    if (displaced != nil) {
+        val allowed: u64 = may_change(dir, displaced);
+        if (abi.is_err(allowed) != 0) { ret allowed; }
+        ret vfs.replace(src, displaced);
+    }
+    val b: u64 = path.base_index(?to[0], tnl);
+    ret vfs.rename(src, dir, ?to[b], tnl - b);
+}
+
+pub fun sys_chdir(pva: u64, plen: u64) u64 {
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    var nd: *vfs.Node = nil;
+    val fr: u64 = find_node(?full[0], n, ?nd);
+    if (abi.is_err(fr) != 0) { ret fr; }
+    if (nd.kind != abi.KIND_DIR) { ret e(abi.E_NOTDIR); }
+    if (vfs.allowed(nd, abi.X_OK) == 0) { ret e(abi.E_ACCES); }
+    val p: *proc.Proc = cur();
+    mem.copy((?p.cwd[0])::u64, (?full[0])::u64, n);
+    p.cwd_len = n;
+    ret 0;
+}
+
+pub fun sys_getcwd(buf: u64, len: u64) u64 {
+    val p: *proc.Proc = cur();
+    var n: u64 = p.cwd_len;
+    if (n > len) { n = len; }
+    if (uaccess.to_user(buf, (?p.cwd[0])::u64, n) == 0) { ret e(abi.E_FAULT); }
+    ret p.cwd_len;
+}
+
+pub fun sys_pipe(out: u64, socket_kind: u64) u64 {
+    if (ok(out, 16, 1) == 0) { ret e(abi.E_FAULT); }
+    var pp: *pipe.Pipe = nil;
+    if (socket_kind == 0) { pp = pipe.new(); if (pp == nil) { ret e(abi.E_NOMEM); } }
+    var r: *file.Handle = nil;
+    var w: *file.Handle = nil;
+    if (socket_kind != 0) {
+        if (file.local_pair(socket_kind & ~(abi.SOCK_NONBLOCK | abi.SOCK_CLOEXEC), ?r, ?w) == 0) { ret e(abi.E_NOMEM); }
+        if ((socket_kind & abi.SOCK_NONBLOCK) != 0) { r.flags = r.flags | abi.O_NONBLOCK; w.flags = w.flags | abi.O_NONBLOCK; }
+    } or {
+        if (file.pipe_ends(pp, ?r, ?w) == 0) { pipe.close_reader(pp); pipe.close_writer(pp); ret e(abi.E_NOMEM); }
+    }
+    val ri: u64 = install(r);
+    if (abi.is_err(ri) != 0) {
+        file.close(r);
+        file.close(w);
+        ret ri;
+    }
+    val wi: u64 = install(w);
+    if (abi.is_err(wi) != 0) {
+        cur().handles[ri] = 0;
+        file.close(r);
+        file.close(w);
+        ret wi;
+    }
+    if ((socket_kind & abi.SOCK_CLOEXEC) != 0) { cur().fdflags[ri] = abi.FD_CLOEXEC::u8; cur().fdflags[wi] = abi.FD_CLOEXEC::u8; }
+    var pair: [2]u64;
+    pair[0] = ri;
+    pair[1] = wi;
+    if (uaccess.put[[2]u64](out, ?pair) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+pub fun sys_mount(dva: u64, dlen: u64, pva: u64, plen: u64) u64 {
+    if (is_root() == 0) { ret e(abi.E_PERM); }
+    var dp: [512]u8;
+    val dn: u64 = user_path(dva, dlen, ?dp[0]);
+    if (abi.is_err(dn) != 0) { ret dn; }
+    val dev: *vfs.Node = vfs.lookup(?dp[0], dn);
+    if (dev == nil) { ret e(abi.E_NOENT); }
+    if (dev.kind != abi.KIND_DEV) { ret e(abi.E_INVAL); }
+    val b: *parts.Bdev = parts.get(dev.dev);
+    if (b == nil) { ret e(abi.E_INVAL); }
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    val at: *vfs.Node = vfs.lookup(?full[0], n);
+    if (at == nil) { ret e(abi.E_NOENT); }
+    val mr: u64 = mount.mount_at(b, at);
+    kprint.level(kprint.INFO);
+    kprint.puts("mount: \0");
+    var di: u64 = 0;
+    for (di < dn) {
+        kprint.putc(dp[di]);
+        di = di + 1;
+    }
+    kprint.puts(" on \0");
+    var fi: u64 = 0;
+    for (fi < n) {
+        kprint.putc(full[fi]);
+        fi = fi + 1;
+    }
+    if (abi.is_err(mr) != 0) {
+        kprint.puts(" failed: \0");
+        kprint.puts(abi.err_name(mr));
+    } or {
+        events.begin("mount \0");
+        events.textn(?dp[0], dn);
+        events.char(32);
+        events.textn(?full[0], n);
+        events.end();
+    }
+    kprint.putc(10);
+    ret mr;
+}
+
+pub fun sys_mounts(idx: u64, out: u64) u64 {
+    if (ok(out, $size_of(abi.MountInfo)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    val m: *mount.Mount = mount.nth(idx);
+    if (m == nil) { ret 0; }
+    var mi: abi.MountInfo;
+    val b: *parts.Bdev = parts.find(m.disk, m.start);
+    if (b != nil) { parts.dev_name(b, ?mi.dev[0]); }
+    if (m.root == nil) {
+        mi.dir[0] = 47;
+    } or {
+        var full: [512]u8;
+        var length: u64 = vfs.path_of(m.root, ?full[0]);
+        if (length > 255) { length = 255; }
+        mem.copy((?mi.dir[0])::u64, (?full[0])::u64, length);
+    }
+    mount.space(m, ?mi.total, ?mi.free);
+    val kn: *u8 = mount.kind_name(m);
+    mem.copy((?mi.fstype[0])::u64, kn::u64, mem.cstrlen(kn));
+    if (uaccess.put[abi.MountInfo](out, ?mi) == 0) { ret e(abi.E_FAULT); }
+    ret 1;
+}
+
+pub fun sys_umount(pva: u64, plen: u64) u64 {
+    if (is_root() == 0) { ret e(abi.E_PERM); }
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    val r: *vfs.Node = vfs.lookup(?full[0], n);
+    if (r == nil) { ret e(abi.E_NOENT); }
+    var res: u64 = 0;
+    if (r.kind == abi.KIND_DEV) {
+        val b: *parts.Bdev = parts.get(r.dev);
+        if (b == nil) { ret e(abi.E_INVAL); }
+        res = mount.unmount_dev(b);
+    } or {
+        res = mount.unmount(r);
+    }
+    kprint.level(kprint.INFO);
+    kprint.puts("umount: \0");
+    var i: u64 = 0;
+    for (i < n) {
+        kprint.putc(full[i]);
+        i = i + 1;
+    }
+    if (abi.is_err(res) != 0) {
+        kprint.puts(" failed: \0");
+        kprint.puts(abi.err_name(res));
+    } or {
+        events.begin("umount \0");
+        events.textn(?full[0], n);
+        events.end();
+    }
+    kprint.putc(10);
+    ret res;
+}
+
+pub fun sys_seek(h: u64, off: u64, whence: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind != file.NODE) { ret e(abi.E_SPIPE); }
+    if (f.node.kind == abi.KIND_DEV && (vfs.tty_of(f.node.dev) != 0xFF || f.node.dev == vfs.DEV_EVENTS)) { ret e(abi.E_SPIPE); }
+    var base: u64 = 0;
+    if (whence == abi.SEEK_CUR) { base = f.offset; }
+    or (whence == abi.SEEK_END) { base = f.node.size; }
+    or (whence != abi.SEEK_SET) { ret e(abi.E_INVAL); }
+    val to: u64 = base + off; # wraps for negative offsets
+    if (to >= abi.ERR_MIN) { ret e(abi.E_INVAL); }
+    f.offset = to;
+    ret to;
+}
+
+# PREAD / PWRITE: at `off`, leaving the handle's own offset where it was
+pub fun sys_pread(h: u64, buf: u64, n: u64, off: u64, writing: u8) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind != file.NODE) { ret e(abi.E_SPIPE); }
+    if (f.node.kind == abi.KIND_DEV && (vfs.tty_of(f.node.dev) != 0xFF || f.node.dev == vfs.DEV_EVENTS)) { ret e(abi.E_SPIPE); }
+    if (off >= abi.ERR_MIN) { ret e(abi.E_INVAL); }
+    if (n == 0) { ret 0; }
+    if (ok(buf, n, (writing == 0)::u8) == 0) { ret e(abi.E_FAULT); }
+    val saved: u64 = f.offset;
+    val flags: u64 = f.flags;
+    f.offset = off;
+    f.flags = f.flags & ~abi.O_APPEND;
+    val r: u64 = buffered_io(f, buf, n, writing);
+    f.offset = saved;
+    f.flags = flags;
+    ret r;
+}
+
+# FDPATH: the absolute path of the file or directory a handle is open on
+pub fun sys_fdpath(h: u64, buf: u64, len: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (f.kind != file.NODE) { ret e(abi.E_INVAL); }
+    if (f.node.unlinked != 0) { ret e(abi.E_NOENT); }
+    var p: [512]u8;
+    val n: u64 = vfs.path_of(f.node, ?p[0]);
+    var k: u64 = n;
+    if (k > len) { k = len; }
+    if (uaccess.to_user(buf, (?p[0])::u64, k) == 0) { ret e(abi.E_FAULT); }
+    ret n;
+}
+
+pub fun sys_dup2(h: u64, to: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil || to >= abi.MAX_HANDLES) { ret e(abi.E_BADF); }
+    if (h == to) { ret to; }
+    val p: *proc.Proc = cur();
+    if (to >= p.nofile_soft) { ret e(abi.E_BADF); }
+    if (p.handles[to] != 0) {
+        val closing: *file.Handle = p.handles[to]::*file.Handle;
+        if (closing.kind == file.NODE) { record_locks.clear(p.pid, closing.node::u64); }
+        file.close(closing);
+    }
+    p.handles[to] = file.dup(f)::u64;
+    p.fdflags[to] = 0;
+    ret to;
+}
+
+pub fun sys_fcntl(h: u64, cmd: u64, arg: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    val p: *proc.Proc = cur();
+    if (cmd >= 20 && cmd <= 22) {
+        if (ok(arg, 40, 1) == 0) { ret e(abi.E_FAULT); }
+        var data: [5]u64;
+        if (uaccess.get[[5]u64](arg, ?data) == 0) { ret e(abi.E_FAULT); }
+        val held: *file.Handle = file.dup(f);
+        fin { file.close(held); }
+        var result: u64 = record_locks.operate(p, held, cmd - 20, ?data[0]);
+        val waiter: *proc.Proc = proc.current_thread();
+        fin { waiter.record_wait_owner = 0; }
+        for (cmd == 22 && result == e(abi.E_AGAIN)) {
+            if (record_locks.deadlocked(p.pid, data[4]) != 0) { ret e(abi.E_DEADLK); }
+            waiter.record_wait_owner = data[4];
+            fs_lock.release();
+            proc.sleep_ticks(1);
+            fs_lock.acquire();
+            if (proc.interrupted(p) != 0) { ret e(abi.E_INTR); }
+            result = record_locks.operate(p, held, cmd - 20, ?data[0]);
+        }
+        if (abi.is_err(result) != 0) { ret result; }
+        if (cmd == 20) {
+            if (uaccess.put[[5]u64](arg, ?data) == 0) { ret e(abi.E_FAULT); }
+        }
+        ret 0;
+    }
+    if (cmd == abi.F_DUP2_CLOEXEC) {
+        if (h == arg) { ret e(abi.E_INVAL); }
+        val result: u64 = sys_dup2(h, arg);
+        if (abi.is_err(result) == 0) { p.fdflags[result] = abi.FD_CLOEXEC::u8; }
+        ret result;
+    }
+    if (cmd == abi.F_DUPFD || cmd == abi.F_DUPFD_CLOEXEC) {
+        if (arg >= p.nofile_soft) { ret e(abi.E_INVAL); }
+        val r: u64 = install_from(file.dup(f), arg);
+        if (abi.is_err(r) != 0) { file.close(f); }
+        or (cmd == abi.F_DUPFD_CLOEXEC) { p.fdflags[r] = abi.FD_CLOEXEC::u8; }
+        ret r;
+    }
+    if (cmd == abi.F_GETFD) { ret p.fdflags[h]::u64; }
+    if (cmd == abi.F_SETFD) {
+        p.fdflags[h] = (arg & abi.FD_CLOEXEC)::u8;
+        ret 0;
+    }
+    if (cmd == abi.F_GETFL) { ret f.flags; }
+    if (cmd == abi.F_SETFL) {
+        f.flags = (f.flags & ~(abi.O_APPEND | abi.O_NONBLOCK)) | (arg & (abi.O_APPEND | abi.O_NONBLOCK));
+        if (f.kind == file.SOCK) { f.sock.nonblock = ((arg & abi.O_NONBLOCK) != 0)::u8; }
+        ret 0;
+    }
+    ret e(abi.E_INVAL);
+}
+
+pub fun sys_fstat(h: u64, out: u64) u64 {
+    val f: *file.Handle = handle(h);
+    if (f == nil) { ret e(abi.E_BADF); }
+    if (ok(out, $size_of(abi.Stat)::u64, 1) == 0) { ret e(abi.E_FAULT); }
+    var st: abi.Stat;
+    if (f.kind == file.NODE) {
+        fill_stat(f.node, ?st);
+    } or {
+        st.mode = 0o600;
+        st.kind = abi.KIND_PIPE;
+        if (f.kind == file.SOCK || f.kind == file.LOCAL_SOCKET) { st.kind = abi.KIND_SOCKET; }
+        st.size = 0;
+        st.mtime = 0;
+        st.sector = 0;
+        st.rdev = 0;
+        st.dev = 0;
+        st.ino = f.identity;
+        if (f.kind == file.PIPE_R || f.kind == file.PIPE_W) { st.ino = f.pipe::u64; }
+        st.nlink = 1;
+    }
+    if (uaccess.put[abi.Stat](out, ?st) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+# symlinks store their target without following the final directory entry
+pub fun sys_symlink(target: u64, length: u64, pva: u64, plen: u64) u64 {
+    if (length == 0 || length >= path.MAX) { ret e(abi.E_INVAL); }
+    var link: [512]u8;
+    if (uaccess.from_user((?link[0])::u64, target, length) == 0) { ret e(abi.E_FAULT); }
+    var full: [512]u8;
+    val n: u64 = user_path(pva, plen, ?full[0]);
+    if (abi.is_err(n) != 0) { ret n; }
+    if (vfs.lookup_mode(?full[0], n, 0) != nil) { ret e(abi.E_EXIST); }
+    if (vfs.was_denied() != 0) { ret e(abi.E_ACCES); }
+    val dir: *vfs.Node = vfs.parent_dir(?full[0], n);
+    if (dir == nil) { ret e(abi.E_NOENT); }
+    val permission: u64 = may_change(dir, nil);
+    if (abi.is_err(permission) != 0) { ret permission; }
+    val b: u64 = path.base_index(?full[0], n);
+    var nd: *vfs.Node = nil;
+    val made: u64 = vfs.create(dir, ?full[b], n - b, abi.KIND_LINK, 0x1FF, ?nd);
+    if (abi.is_err(made) != 0) { ret made; }
+    val wrote: u64 = vfs.write(nd, 0, (?link[0])::u64, length);
+    if (wrote != length) {
+        vfs.unlink(nd);
+        if (abi.is_err(wrote) != 0) { ret wrote; }
+        ret e(abi.E_IO);
+    }
+    ret 0;
+}
+
+pub fun sys_fchmod(fd: u64, mode: u64) u64 {
+    val f: *file.Handle = handle(fd);
+    if (f == nil || f.kind != file.NODE) { ret e(abi.E_BADF); }
+    val nd: *vfs.Node = f.node;
+    if (nd.kind == abi.KIND_LINK) { ret e(abi.E_NOTSUP); }
+    if (nd.fs == vfs.FS_ISO) { ret e(abi.E_ROFS); }
+    if (is_root() == 0 && cur().euid != nd.uid) { ret e(abi.E_PERM); }
+    var permissions: u64 = mode & 0xFFF;
+    if (is_root() == 0 && cur().egid != nd.gid) { permissions = permissions & ~abi.S_ISGID; }
+    vfs.set_attr(nd, permissions, nd.uid, nd.gid);
+    ret 0;
+}
+
+pub fun sys_readdir_long(fd: u64, index: u64, out: u64) u64 {
+    val f: *file.Handle = handle(fd);
+    if (f == nil || f.kind != file.NODE) { ret e(abi.E_BADF); }
+    if (f.node.kind != abi.KIND_DIR) { ret e(abi.E_NOTDIR); }
+    val sequential: u8 = (index == 0xFFFFFFFFFFFFFFFF)::u8;
+    var bytes: u64 = $size_of(abi.LongEntry);
+    if (sequential != 0) { index = f.offset; bytes = bytes + 8; }
+    if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
+    val c: *vfs.Node = vfs.nth_child(f.node, index);
+    if (c == nil) { ret 0; }
+    var en: abi.LongEntry;
+    en.kind = c.kind;
+    en.size = c.size;
+    en.mtime = vfs.mtime_of(c);
+    en.mode = c.mode;
+    en.uid = c.uid;
+    en.gid = c.gid;
+    en.name_len = c.name_len;
+    mem.copy((?en.name[0])::u64, (?c.name[0])::u64, c.name_len);
+    if (uaccess.put[abi.LongEntry](out, ?en) == 0) { ret e(abi.E_FAULT); }
+    if (sequential != 0) {
+        var inode: u64 = c.ino;
+        if (inode == 0) { inode = index + 1; }
+        if (uaccess.write_word(out + $size_of(abi.LongEntry)::u64, inode) == 0) { ret e(abi.E_FAULT); }
+        f.offset = f.offset + 1;
+    }
+    ret 1;
+}

@@ -1,0 +1,240 @@
+use abi:    sdk.abi;
+use apic:   machos.arch.x86_64.apic;
+use vmm:    machos.mm.vmm;
+use mem:    machos.kern.mem;
+use proc:   machos.kern.proc;
+use exec:   machos.kern.exec;
+use exit:   machos.kern.exit;
+use mmap:   machos.kern.mmap;
+use smp:    machos.arch.x86_64.smp;
+use fs_lock: machos.kern.fs_lock;
+use uaccess: machos.kern.uaccess;
+use machos.kern.sys_common.cur;
+use machos.kern.sys_common.ok;
+use machos.kern.sys_common.e;
+
+# --- threads ------------------------------------------------------------------
+
+pub fun sys_thread_spawn(rip: u64, rsp: u64, arg: u64, fsbase: u64, tid_word: u64, attrs: *u64) u64 {
+    if (rip >= 0x800000000000 || rsp >= 0x800000000000 || fsbase >= 0x800000000000) { ret e(abi.E_INVAL); }
+    if (tid_word != 0 && ok(tid_word, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    val p: *proc.Proc = cur();
+    val t: *proc.Proc = proc.alloc_thread(p);
+    if (t == nil) { ret e(abi.E_AGAIN); }
+    t.fsbase = fsbase;
+    t.clear_tid = tid_word;
+    if (attrs != nil) {
+        if ((attrs[4] & 1) != 0) { apply_scheduling(t, attrs[5], attrs[6], attrs[9], attrs[10], attrs[11], attrs[12]); }
+        if ((attrs[4] & 2) != 0) { t.sig_mask = attrs[7] & ~(abi.sigbit(abi.SIGKILL) | abi.sigbit(abi.SIGSTOP)); }
+        if ((attrs[4] & 4) != 0) { t.affinity = attrs[8]; }
+        if ((attrs[4] & 16) != 0) { proc.add_process_scope(t, ((attrs[4] & 1) == 0)::u8); }
+    }
+    proc.start(t, rip, rsp, arg, 0, 0);
+    ret t.pid;
+}
+
+pub fun sys_thread_exit(run_exit_handlers: u64, stack: u64, size: u64, completion: u64) u64 {
+    val t: *proc.Proc = proc.current_thread();
+    val p: *proc.Proc = cur();
+    val live: u64 = proc.thread_count(p);
+    # The initial pthread may already have exited and parked its leader slot.
+    # When the last live pthread exits, use normal process resource teardown.
+    if (live == 1 || (live == 2 && t != p && p.state == proc.BLOCKED && p.chan == 0xFFFFFFFFFFFFFFFF)) {
+        if (run_exit_handlers == 1) { ret 1; }
+        exit.exit_with(0);
+    }
+
+    if (t.clear_tid != 0 && uaccess.write_word(t.clear_tid, 0) != 0) {
+        proc.futex_wake(cur(), t.clear_tid, 0xFFFFFFFF);
+    }
+    if (run_exit_handlers == 1 && size != 0) { mmap.munmap(p, stack, size); }
+    if (run_exit_handlers == 1 && completion != 0 && uaccess.write_word(completion, 0) != 0) {
+        proc.futex_wake(p, futex_key(completion), 0xFFFFFFFF);
+    }
+    # Scheduling away must not hold the filesystem gate.
+    if (run_exit_handlers == 1) { fs_lock.release(); }
+    proc.thread_exit();
+    if (run_exit_handlers == 1) { fs_lock.acquire(); }
+    ret 0;
+}
+
+# Shared futexes use the physical word as their key, including its offset.
+# Private keys remain scoped to the process and preserve the existing ABI.
+pub fun futex_key(addr: u64) u64 {
+    val entry: u64 = vmm.lookup(cur().pml4, addr);
+    if ((entry & (vmm.P | vmm.SHARED)) == (vmm.P | vmm.SHARED)) {
+        ret 0x8000000000000000 | (entry & 0x000FFFFFFFFFF000) | (addr & 4095);
+    }
+    ret addr;
+}
+
+pub fun sys_futex_wait(addr: u64, expected: u64, ms: u64, bytes: u64) u64 {
+    var value: u64;
+    if ((addr & (bytes - 1)) != 0 || uaccess.read_word(addr, bytes, ?value) == 0) { ret e(abi.E_FAULT); }
+    if (bytes == 4 && expected > 0xFFFFFFFF) { ret e(abi.E_INVAL); }
+    if (value != expected) { ret e(abi.E_AGAIN); }
+    var t: u64 = 0;
+    if (ms != 0) {
+        # the next tick may be imminent; only whole subsequent ticks count.
+        if (ms > (0xFFFFFFFFFFFFFFFF - 999) / apic.HZ) { ret e(abi.E_INVAL); }
+        t = (ms * apic.HZ + 999) / 1000 + 1;
+    }
+    # A signal queued before this syscall cannot wake a future sleeper.
+    if (proc.interrupted(cur()) != 0) { ret e(abi.E_INTR); }
+    if (proc.futex_wait(futex_key(addr), t) != 0) { ret e(abi.E_TIMEDOUT); }
+    if (proc.interrupted(cur()) != 0) { ret e(abi.E_INTR); }
+    ret 0;
+}
+
+pub fun sys_thread_name(set: u64, buffer: u64, capacity: u64, tid: u64) u64 {
+    var t: *proc.Proc = proc.current_thread();
+    if (tid != 0) {
+        t = nil;
+        var i: u64 = 0;
+        for (i < proc.MAX) {
+            val candidate: *proc.Proc = proc.slot(i);
+            if (candidate.state != proc.FREE && candidate.pid == tid && proc.process_of(candidate) == cur()) { t = candidate; brk; }
+            i = i + 1;
+        }
+        if (t == nil) { ret e(abi.E_SRCH); }
+    }
+    if (set != 0) {
+        if (capacity > 15) { ret e(abi.E_RANGE); }
+        if (uaccess.from_user((?t.name[0])::u64, buffer, capacity) == 0) { ret e(abi.E_FAULT); }
+        t.name_len = capacity;
+        ret 0;
+    }
+    if (capacity <= t.name_len) { ret e(abi.E_RANGE); }
+    var name: [32]u8;
+    mem.copy((?name[0])::u64, (?t.name[0])::u64, t.name_len);
+    if (uaccess.to_user(buffer, (?name[0])::u64, t.name_len + 1) == 0) { ret e(abi.E_FAULT); }
+    ret t.name_len;
+}
+
+# CPU ids use one mask word: this kernel supports at most sixteen CPUs
+pub fun sys_affinity(set: u64, words: u64, capacity: u64, required: u64) u64 {
+    var allowed: u64 = 1;
+    var cpu_index: u64 = 1;
+    for (cpu_index < smp.MAX) {
+        if (smp.is_up(cpu_index) != 0) { allowed = allowed | (1u64 << cpu_index); }
+        cpu_index = cpu_index + 1;
+    }
+    val t: *proc.Proc = proc.current_thread();
+    if (set != 0) {
+        if (capacity == 0 || capacity > 256) { ret e(abi.E_INVAL); }
+        if (ok(words, capacity * 8, 0) == 0) { ret e(abi.E_FAULT); }
+        var mask: u64;
+        if (uaccess.get[u64](words, ?mask) == 0) { ret e(abi.E_FAULT); }
+        if (mask == 0 || (mask & ~allowed) != 0) { ret e(abi.E_INVAL); }
+        var i: u64 = 1;
+        for (i < capacity) {
+            var extra: u64;
+            if (uaccess.get[u64](words + i * 8, ?extra) == 0) { ret e(abi.E_FAULT); }
+            if (extra != 0) { ret e(abi.E_INVAL); }
+            i = i + 1;
+        }
+        t.affinity = mask;
+        ret 0;
+    }
+    if (uaccess.write_word(required, 1) == 0) { ret e(abi.E_FAULT); }
+    if (capacity == 0) { ret e(abi.E_RANGE); }
+    if (ok(words, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    var mask: u64 = t.affinity;
+    if (mask == 0) { mask = allowed; }
+    if (uaccess.write_word(words, mask) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
+
+pub fun posix_thread(tid: u64) *proc.Proc {
+    if (tid == 0) { ret proc.current_thread(); }
+    var i: u64 = 0;
+    for (i < proc.MAX) {
+        val t: *proc.Proc = proc.slot(i);
+        if (t.state != proc.FREE && t.state != proc.ZOMBIE && t.pid == tid) { ret t; }
+        i = i + 1;
+    }
+    ret nil;
+}
+pub fun valid_scheduling(kind: u64, priority: u64, low: u64, period: u64, budget: u64, maximum: u64) u8 {
+    if (priority > 99) { ret 0; }
+    if (kind == proc.SCHED_SPORADIC) {
+        if (low == 0 || priority <= low || period == 0 || budget == 0 || budget > period ||
+            maximum == 0 || maximum > proc.SS_REPL_MAX) { ret 0; }
+        ret 1;
+    }
+    ret (kind <= 2 && ((kind == 0 && priority == 0) || (kind != 0 && priority != 0)))::u8;
+}
+
+fun apply_scheduling(t: *proc.Proc, kind: u64, priority: u64, low: u64, period: u64, budget: u64, maximum: u64) {
+    if (kind == proc.SCHED_SPORADIC) { proc.set_sporadic(t, priority, low, period, budget, maximum); }
+    or { proc.set_scheduling(t, kind, priority); }
+}
+
+pub fun sys_posix_sched(op: u64, tid: u64, policy: u64, priority: u64, out: u64) u64 {
+    if (op == 3) { ret smp.online(); }
+    if (op > 9) { ret e(abi.E_INVAL); }
+    var t: *proc.Proc = posix_thread(tid);
+    if (t == nil) { ret e(abi.E_SRCH); }
+    val owner: *proc.Proc = proc.process_of(t);
+    if (cur().euid != 0 && cur().euid != owner.uid && cur().euid != owner.euid) { ret e(abi.E_PERM); }
+    # Process-directed calls address the group's external configuration;
+    # pthread calls (4 and 6) address the individual scheduling context.
+    val process_call: u8 = (op == 5 || op == 7 || op == 8 || op < 3)::u8;
+    if (process_call != 0 && t.process_scope != 0 && tid == 0) { t = owner; }
+    val use_scope: u8 = (process_call != 0 && t == owner && owner.scope.members != 0)::u8;
+    var old_policy: u64 = t.sched_policy;
+    var old_priority: u64 = proc.scheduling_priority(t);
+    var ss: *proc.Sporadic = ?t.sporadic;
+    if (use_scope != 0) {
+        old_policy = owner.scope.policy;
+        old_priority = owner.scope.priority;
+        ss = ?owner.scope.sporadic;
+        if (old_policy == proc.SCHED_SPORADIC) { old_priority = ss.high; }
+    }
+    if (op == 0 || op == 4 || op == 8) {
+        if (op == 0 && out == 0) { ret 0; }
+        var bytes: u64 = 16;
+        if (op != 0) { bytes = 48; }
+        if (ok(out, bytes, 1) == 0) { ret e(abi.E_FAULT); }
+        var a: [6]u64;
+        a[0] = old_policy; a[1] = old_priority;
+        if (op != 0) { a[2] = ss.low; a[3] = ss.period; a[4] = ss.budget; a[5] = ss.maximum; }
+        if (uaccess.to_user(out, (?a[0])::u64, bytes) == 0) { ret e(abi.E_FAULT); }
+        ret 0;
+    }
+    if (op == 9) {
+        if (valid_scheduling(t.sched_policy, priority, t.sporadic.low, t.sporadic.period, t.sporadic.budget, t.sporadic.maximum) == 0) { ret e(abi.E_INVAL); }
+        if (cur().euid != 0 && (owner.uid != cur().euid || priority > proc.scheduling_priority(t))) { ret e(abi.E_PERM); }
+        proc.change_priority(t, priority);
+        t.scope_inherited = 0;
+        smp.kick();
+        ret 0;
+    }
+    var params: [6]u64;
+    params[0] = policy; params[1] = priority;
+    if (op == 5 || op == 6 || op == 7) {
+        if (uaccess.get[[6]u64](out, ?params) == 0) { ret e(abi.E_FAULT); }
+    }
+    if (op == 1 || op == 5) { params[0] = old_policy; }
+    if (valid_scheduling(params[0], params[1], params[2], params[3], params[4], params[5]) == 0) { ret e(abi.E_INVAL); }
+    if (cur().euid != 0 && (owner.uid != cur().euid || params[0] != 0 || params[1] > old_priority)) { ret e(abi.E_PERM); }
+    if (op < 3 && out != 0) {
+        if (ok(out, 16, 1) == 0) { ret e(abi.E_FAULT); }
+        var previous: [2]u64;
+        previous[0] = old_policy; previous[1] = old_priority;
+        if (uaccess.put[[2]u64](out, ?previous) == 0) { ret e(abi.E_FAULT); }
+    }
+    apply_scheduling(t, params[0], params[1], params[2], params[3], params[4], params[5]);
+    if (process_call != 0 && t == owner) { proc.update_process_scope(owner); }
+    if (op == 6) { t.scope_inherited = 0; }
+    smp.kick();
+    if (op == 7) { ret old_policy; }
+    ret 0;
+}
+
+pub fun sys_stack_bounds(low: u64, high: u64) u64 {
+    if (ok(low, 8, 1) == 0 || ok(high, 8, 1) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.write_word(low, exec.STACK_TOP - exec.STACK_RESERVE) == 0) { ret e(abi.E_FAULT); }
+    if (uaccess.write_word(high, exec.STACK_TOP) == 0) { ret e(abi.E_FAULT); }
+    ret 0;
+}
