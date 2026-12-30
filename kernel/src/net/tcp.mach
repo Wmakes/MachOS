@@ -60,6 +60,16 @@ pub rec Conn {
     snd_una:   u32;    # the oldest byte not yet acknowledged
     snd_nxt:   u32;    # the next byte to send
     snd_wnd:   u64;    # what the peer can take
+    cwnd:      u64;    # congestion window in bytes
+    ssthresh:  u64;
+    ca_bytes:  u64;    # acknowledged bytes toward the next increase
+    dup_acks:  u64;
+    recovering: u8;
+    partial_ack: u8;
+    recover:   u32;    # exclusive end of the flight at loss detection
+    after_timeout: u8;
+    replay:    u32;    # retransmission cursor, independent of snd_nxt
+    last_send: u64;
     rcv_nxt:   u32;    # the next byte expected
     mss:       u64;
     tx:        u64;    # BUFSZ: bytes from snd_una on, tx_len of them
@@ -264,43 +274,73 @@ fun arm(c: *Conn) {
     if (c.rtx_at == 0) { c.rtx_at = now() + c.rto; }
 }
 
-# send what the window and the queue allow, then the FIN when it is due
+# RFC 5681 initial window for the negotiated MSS (at most 1460).
+fun initial_window(c: *Conn) u64 {
+    if (c.mss > 1095) { ret 3 * c.mss; }
+    ret 4 * c.mss;
+}
+
+fun start_congestion(c: *Conn) {
+    c.cwnd = initial_window(c);
+    if (c.tries != 0) { c.cwnd = c.mss; }
+    c.ssthresh = BUFSZ;
+}
+
+fun send_window(c: *Conn) u64 {
+    if (c.snd_wnd < c.cwnd) { ret c.snd_wnd; }
+    ret c.cwnd;
+}
+
+# Send what both windows allow, then the FIN when it is due.
 fun output(c: *Conn) {
     if (c.state != ESTABLISHED && c.state != CLOSE_WAIT && c.state != FIN_WAIT1
         && c.state != CLOSING && c.state != LAST_ACK) { ret; }
+    if (c.snd_nxt == c.snd_una && now() - c.last_send > c.rto && c.cwnd > initial_window(c)) {
+        c.cwnd = initial_window(c);
+        c.ca_bytes = 0;
+    }
     for {
-        val inflight: u64 = (c.snd_nxt - c.snd_una)::u64;
-        # the FIN takes a sequence number but no byte of tx
-        var sent_data: u64 = inflight;
-        if (c.fin_sent != 0 && sent_data > 0) { sent_data = sent_data - 1; }
-        if (sent_data >= c.tx_len) { brk; }
-        val wnd: u64 = c.snd_wnd;
-        if (wnd == 0 && inflight == 0) {
+        # After a timeout, replay the old flight before sending new bytes.
+        # Keep snd_nxt high so late ACKs for the original flight are valid.
+        val replaying: u8 = (c.after_timeout != 0 && lt(c.replay, c.recover) != 0)::u8;
+        var seq: u32 = c.snd_nxt;
+        if (replaying != 0) { seq = c.replay; }
+        val inflight: u64 = (seq - c.snd_una)::u64;
+        if (inflight > c.tx_len || (inflight == c.tx_len && (c.fin_want == 0 ||
+            (c.fin_sent != 0 && replaying == 0)))) { brk; }
+        val wnd: u64 = send_window(c);
+        if (c.snd_wnd == 0 && inflight == 0) {
             # Probe with an already acknowledged sequence number. Advancing
             # snd_nxt here leaves a gap when the receiver opens its window:
             # the rejected probe byte otherwise waits for a retransmit timer.
             if (c.probe_at == 0 || now() >= c.probe_at) {
-                send_segment(c, c.snd_una - 1, PSH, c.tx_start, 1);
+                if (c.tx_len != 0) { send_segment(c, c.snd_una - 1, PSH, c.tx_start, 1); }
+                or { send_segment(c, c.snd_una - 1, 0, 0, 0); }
                 c.probe_at = now() + apic.HZ;
             }
             brk;
         }
         if (inflight >= wnd) { brk; }
-        var n: u64 = c.tx_len - sent_data;
+        if (inflight == c.tx_len) {
+            send_segment(c, seq, FIN, 0, 0);
+            if (replaying != 0) { c.replay = seq + 1; }
+            or { c.snd_nxt = seq + 1; }
+            c.fin_sent = 1;
+            c.last_send = now();
+            arm(c);
+            if (c.state == ESTABLISHED) { c.state = FIN_WAIT1; }
+            or (c.state == CLOSE_WAIT) { c.state = LAST_ACK; }
+            brk;
+        }
+        var n: u64 = c.tx_len - inflight;
         if (n > wnd - inflight) { n = wnd - inflight; }
         if (n > c.mss) { n = c.mss; }
-        send_segment(c, c.snd_nxt, PSH, c.tx_start + sent_data, n);
-        c.snd_nxt = c.snd_nxt + n::u32;
+        if (replaying != 0 && n > (c.recover - seq)::u64) { n = (c.recover - seq)::u64; }
+        send_segment(c, seq, PSH, c.tx_start + inflight, n);
+        if (replaying != 0) { c.replay = seq + n::u32; }
+        or { c.snd_nxt = seq + n::u32; }
+        c.last_send = now();
         arm(c);
-    }
-    # everything sent: the FIN
-    if (c.fin_want != 0 && c.fin_sent == 0 && (c.snd_nxt - c.snd_una)::u64 == c.tx_len) {
-        send_segment(c, c.snd_nxt, FIN, 0, 0);
-        c.snd_nxt = c.snd_nxt + 1;
-        c.fin_sent = 1;
-        arm(c);
-        if (c.state == ESTABLISHED) { c.state = FIN_WAIT1; }
-        or (c.state == CLOSE_WAIT) { c.state = LAST_ACK; }
     }
 }
 
@@ -371,24 +411,109 @@ fun accept_data(c: *Conn, seq: u32, p: *u8, len: u64, fin: u8) {
     if (ready != 0) { wake(c); }
 }
 
-# an acknowledgement up to `ackno`: what it covers leaves the send ring
-fun acked(c: *Conn, ackno: u32, wnd: u64) {
-    if (lt(c.snd_una, ackno) != 0 && le(ackno, c.snd_nxt) != 0) {
-        var n: u64 = (ackno - c.snd_una)::u64;
-        # the FIN's sequence number is not a byte in the ring
-        if (c.fin_sent != 0 && ackno == c.snd_nxt && n > c.tx_len) { n = c.tx_len; }
-        if (n > c.tx_len) { n = c.tx_len; }
-        c.tx_start = (c.tx_start + n) % BUFSZ;
-        c.tx_len = c.tx_len - n;
-        c.snd_una = ackno;
-        c.tries = 0;
-        c.rto = apic.HZ;
-        c.rtx_at = 0;
-        if (c.snd_una != c.snd_nxt) { arm(c); }
-        wake(c);
+# Count only data in flight, excluding unsent bytes and FIN.
+fun flight(c: *Conn) u64 {
+    val sent: u64 = (c.snd_nxt - c.snd_una)::u64;
+    if (sent > c.tx_len) { ret c.tx_len; }
+    ret sent;
+}
+
+fun reduce_threshold(c: *Conn) {
+    c.ssthresh = flight(c) / 2;
+    if (c.ssthresh < 2 * c.mss) { c.ssthresh = 2 * c.mss; }
+    c.ca_bytes = 0;
+}
+
+# Fast retransmission never advances snd_nxt or queues the data again.
+fun retransmit(c: *Conn) {
+    var n: u64 = flight(c);
+    if (n > c.mss) { n = c.mss; }
+    if (n > send_window(c)) { n = send_window(c); }
+    if (n != 0) {
+        send_segment(c, c.snd_una, PSH, c.tx_start, n);
+        c.last_send = now();
     }
+}
+
+fun duplicate_ack(c: *Conn) {
+    if (c.recovering != 0) {
+        if (c.cwnd < BUFSZ) { c.cwnd = c.cwnd + c.mss; }
+        ret;
+    }
+    # RFC 6582: do not enter recovery twice for the same flight.
+    if (c.after_timeout != 0 || flight(c) == 0) { ret; }
+    c.dup_acks = c.dup_acks + 1;
+    if (c.dup_acks != 3) { ret; }
+    reduce_threshold(c);
+    c.recover = c.snd_nxt;
+    c.recovering = 1;
+    c.partial_ack = 0;
+    c.cwnd = c.ssthresh + 3 * c.mss;
+    retransmit(c);
+}
+
+fun grow_window(c: *Conn, bytes: u64) {
+    if (bytes == 0 || c.cwnd >= BUFSZ) { ret; }
+    if (c.cwnd < c.ssthresh) {
+        if (bytes > c.mss) { bytes = c.mss; }
+        c.cwnd = c.cwnd + bytes;
+    } or {
+        # Congestion avoidance grows by one MSS per window acknowledged.
+        c.ca_bytes = c.ca_bytes + bytes;
+        if (c.ca_bytes >= c.cwnd) {
+            c.ca_bytes = c.ca_bytes - c.cwnd;
+            c.cwnd = c.cwnd + c.mss;
+        }
+    }
+}
+
+# The ACK covers [snd_una, ackno). A partial ACK repairs the next hole
+# immediately and keeps recovery active until the original flight is covered.
+fun acked(c: *Conn, ackno: u32, wnd: u64, pure: u8) {
+    if (lt(ackno, c.snd_una) != 0 || lt(c.snd_nxt, ackno) != 0) { ret; }
+    val unchanged: u8 = (wnd == c.snd_wnd)::u8;
     c.snd_wnd = wnd;
     if (wnd != 0) { c.probe_at = 0; }
+    if (ackno == c.snd_una) {
+        if (pure != 0 && unchanged != 0 && wnd != 0) { duplicate_ack(c); }
+        or { c.dup_acks = 0; }
+        ret;
+    }
+    var n: u64 = (ackno - c.snd_una)::u64;
+    if (n > c.tx_len) { n = c.tx_len; }
+    c.tx_start = (c.tx_start + n) % BUFSZ;
+    c.tx_len = c.tx_len - n;
+    c.snd_una = ackno;
+    c.dup_acks = 0;
+    c.tries = 0;
+    c.rto = apic.HZ;
+    if (c.after_timeout != 0) {
+        if (lt(c.replay, ackno) != 0) { c.replay = ackno; }
+        if (lt(c.recover, ackno) != 0) { c.after_timeout = 0; }
+    }
+    if (c.recovering != 0 && lt(ackno, c.recover) != 0) {
+        if (n >= c.cwnd) { c.cwnd = 0; }
+        or { c.cwnd = c.cwnd - n; }
+        if (n >= c.mss) { c.cwnd = c.cwnd + c.mss; }
+        if (c.cwnd < c.mss) { c.cwnd = c.mss; }
+        retransmit(c);
+        if (c.partial_ack == 0) {
+            c.rtx_at = 0;
+            arm(c);
+            c.partial_ack = 1;
+        }
+    } or {
+        if (c.recovering != 0) {
+            c.recovering = 0;
+            c.cwnd = c.ssthresh;
+            var remaining: u64 = flight(c);
+            if (remaining < c.mss) { remaining = c.mss; }
+            if (c.cwnd > remaining + c.mss) { c.cwnd = remaining + c.mss; }
+        } or { grow_window(c, n); }
+        c.rtx_at = 0;
+        if (c.snd_una != c.snd_nxt) { arm(c); }
+    }
+    wake(c);
 }
 
 fun fin_acked(c: *Conn) u8 { ret (c.fin_sent != 0 && c.snd_una == c.snd_nxt)::u8; }
@@ -462,6 +587,7 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
         if (kind == 2 && ol == 4) { mss = net.get16(?p[o + 2])::u64; }
         o = o + ol;
     }
+    if (mss == 0) { mss = 536; }
     if (mss > MSS) { mss = MSS; }
 
     var c: *Conn = find(dst, dport, src, sport);
@@ -497,6 +623,7 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
             c.mss = mss;
             c.snd_una = ackno;
             c.snd_wnd = wnd;
+            start_congestion(c);
             c.state = ESTABLISHED;
             c.rtx_at = 0;
             c.tries = 0;
@@ -523,7 +650,7 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
     if (seq != c.rcv_nxt && (c.state == SYN_RCVD || (flags & (SYN | ACK)) != ACK ||
         (len == 0 && (flags & FIN) == 0) || c.peer_fin != 0 || c.owned == 0 && c.fin_want != 0)) {
         if (len > 0 || (flags & (SYN | FIN)) != 0) { send_ack(c); }
-        if ((flags & ACK) != 0) { acked(c, ackno, wnd); }
+        if ((flags & ACK) != 0) { acked(c, ackno, wnd, 0); }
         ret;
     }
     if ((flags & SYN) != 0) { # a SYN inside a connection
@@ -539,6 +666,7 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
         }
         c.snd_una = ackno;
         c.snd_wnd = wnd;
+        start_congestion(c);
         c.state = ESTABLISHED;
         c.rtx_at = 0;
         c.tries = 0;
@@ -549,7 +677,7 @@ pub fun input(src: u32, dst: u32, p: *u8, n: u64) {
             wake(l);
         }
     } or {
-        acked(c, ackno, wnd);
+        acked(c, ackno, wnd, (len == 0 && (flags & FIN) == 0)::u8);
     }
 
     if (c.peer_fin != 0 && (len > 0 || (flags & FIN) != 0)) { send_ack(c); }
@@ -623,11 +751,15 @@ pub fun tick() {
                         send_segment(c, c.iss, SYN, 0, 0);
                         arm(c);
                     } or {
-                        # go back to the oldest unacknowledged byte: the
-                        # data and the FIN go again
-                        c.snd_nxt = c.snd_una;
-                        c.fin_sent = 0;
+                        if (c.tries == 1) { reduce_threshold(c); }
+                        c.cwnd = c.mss;
+                        c.dup_acks = 0;
+                        c.recovering = 0;
+                        c.after_timeout = 1;
+                        c.recover = c.snd_nxt;
+                        c.replay = c.snd_una;
                         output(c);
+                        arm(c);
                     }
                 }
             } or (c.state == ESTABLISHED || c.state == CLOSE_WAIT) {
