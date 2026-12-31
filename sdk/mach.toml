@@ -6,7 +6,7 @@
 [project]
 id = "sdk"
 version = "0.1.0"
-mach = "^8.24.10"
+mach = "^8.28.2"
 src  = "src"
 work = "out/{target.name}/{profile.name}"
 

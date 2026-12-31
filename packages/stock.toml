@@ -1,5 +1,5 @@
 [package.machos-base]
-version = "0.9.8"
+version = "0.9.9"
 protected = true
 licenses = true
 tools = ["init", "login", "sh", "se", "su", "passwd", "mpm", "wget"]
@@ -37,7 +37,7 @@ tools = []
 trees = ["usr/lib/firmware"]
 
 [package.machos-kernel]
-version = "0.9.8"
+version = "0.9.9"
 protected = true
 tools = []
 boot = ["/boot/kernel.elf", "/boot/initrd.tar"]
